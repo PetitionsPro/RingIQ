@@ -1,0 +1,46 @@
+version: '3.8'
+
+# Production overrides for docker-compose.yml
+# Usage: docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+
+services:
+  postgres:
+    restart: always
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}  # Use strong password from environment
+    # Don't expose port in production (only internal network)
+    ports: []
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Don't mount migrations in production
+
+  redis:
+    restart: always
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD}
+    # Don't expose port in production
+    ports: []
+
+  app:
+    restart: always
+    environment:
+      DB_URL: postgresql://voiceai:${POSTGRES_PASSWORD}@postgres:5432/voiceai
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      LOCK_TTL_MS: ${LOCK_TTL_MS:-5000}
+      HOLD_TTL_SECS: ${HOLD_TTL_SECS:-120}
+      AGNO_CONFIG: ${AGNO_CONFIG}
+      DEEPGRAM_KEY: ${DEEPGRAM_KEY}
+      GOOGLE_TTS_KEY: ${GOOGLE_TTS_KEY}
+    # Don't mount source code in production (use image)
+    volumes: []
+    # Use production command (no reload)
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+volumes:
+  postgres_data:
+  redis_data:
