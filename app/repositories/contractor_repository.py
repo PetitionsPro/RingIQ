@@ -57,8 +57,22 @@ class ContractorRepository:
         area_pattern = f"%{area}%"
         
         rows = await self.db.fetch(query, specialization_id, area_pattern, limit)
-        
-        return [dict(row) for row in rows]
+
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            record = dict(row)
+            contractor_id = record.get("contractor_id")
+            if contractor_id is not None:
+                record["contractor_id"] = str(contractor_id)
+            hourly_rate = record.get("hourly_rate")
+            if hourly_rate is not None:
+                record["hourly_rate"] = float(hourly_rate)
+            rating = record.get("rating")
+            if rating is not None:
+                record["rating"] = float(rating)
+            results.append(record)
+
+        return results
     
     async def get_hourly_rate(
         self,
@@ -87,3 +101,19 @@ class ContractorRepository:
             return None
         
         return float(row["hourly_rate"])
+
+    async def list_specializations(self) -> list[dict[str, Any]]:
+        """Return all specializations with ids and display details."""
+
+        query = """
+            SELECT id, title, category
+            FROM specializations
+            ORDER BY title ASC
+        """
+
+        rows = await self.db.fetch(query)
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            record = dict(row)
+            result.append(record)
+        return result

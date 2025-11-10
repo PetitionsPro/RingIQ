@@ -6,7 +6,7 @@ message orchestration with session locking.
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from redis.asyncio import Redis
 import asyncpg
 
@@ -15,9 +15,11 @@ from app.repositories.hold_repository import HoldRepository
 from app.repositories.contractor_repository import ContractorRepository
 from app.repositories.idempotency_repository import IdempotencyRepository
 from app.repositories.audit_repository import AuditRepository
-from app.services.session_service import SessionService
-from app.services.intent_service import IntentService
 from app.redis_helpers import acquire_lock, release_lock
+from app.config import settings
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from app.services.agent_service import AgentService, AgentRunResult
 
 
 class SessionLockedException(Exception):
@@ -35,8 +37,6 @@ class BookingService:
         contractor_repo: ContractorRepository,
         idempotency_repo: IdempotencyRepository,
         audit_repo: AuditRepository,
-        session_service: SessionService,
-        intent_service: IntentService,
         redis: Redis
     ):
         """Initialize service with dependencies.
@@ -47,8 +47,6 @@ class BookingService:
             contractor_repo: Repository for contractor database operations
             idempotency_repo: Repository for idempotency operations
             audit_repo: Repository for audit logging
-            session_service: Service for session state management
-            intent_service: Service for intent detection
             redis: Redis client for distributed locking
         """
         self.booking_repo = booking_repo
@@ -56,8 +54,6 @@ class BookingService:
         self.contractor_repo = contractor_repo
         self.idempotency_repo = idempotency_repo
         self.audit_repo = audit_repo
-        self.session_service = session_service
-        self.intent_service = intent_service
         self.redis = redis
     
     async def confirm_booking(
@@ -270,19 +266,19 @@ class BookingService:
         transcript: str,
         user_id: str | None,
         trace_id: str,
-        agent: Any
+        agent_service: "AgentService"
     ) -> dict[str, Any]:
         """Main orchestration: lock, intent, agent, state, audit.
         
-        Acquires session lock, loads state, detects intent, runs agent,
-        saves state, and releases lock.
+        Acquires session lock, executes the conversational agent, and
+        records the response and metrics before releasing the lock.
         
         Args:
             session_id: Unique session identifier
             transcript: User transcript text
             user_id: Optional user UUID
             trace_id: Unique trace identifier for request
-            agent: Agno BookingAgent instance
+            agent_service: Agent execution service
             
         Returns:
             Dictionary with 'reply_text'
@@ -295,7 +291,7 @@ class BookingService:
         """
         lock_key = f"lock:session:{session_id}"
         lock_owner = str(uuid.uuid4())
-        lock_ttl_ms = 5000
+        lock_ttl_ms = settings.LOCK_TTL_MS
         
         # Acquire session lock
         lock_acquired = await acquire_lock(
@@ -329,57 +325,13 @@ class BookingService:
                 }
             )
             
-            # Load session state
-            session_state = await self.session_service.load_session_state(
-                session_id=session_id
-            )
-            
-            # Detect intent and slots
-            intent_result = await self.intent_service.detect_intent_and_slots(
+            agent_result: "AgentRunResult" = await agent_service.run_chat(
                 transcript=transcript,
-                session_state=session_state
-            )
-            
-            # Write audit log for intent detection
-            await self.audit_repo.create_audit_log(
+                session_id=session_id,
+                user_id=user_id,
                 trace_id=trace_id,
-                session_id=session_id,
-                event_type="intent_detected",
-                payload={
-                    "intent": intent_result.intent,
-                    "slots": intent_result.slots,
-                    "confidence": intent_result.confidence
-                }
             )
-            
-            # Merge slots into session state
-            session_state = self.session_service.apply_slot_updates(
-                session_state=session_state,
-                slots=intent_result.slots
-            )
-            
-            # Check for missing slots
-            missing_slots = self.intent_service.missing_slots_for_intent(
-                intent=intent_result.intent,
-                session_state=session_state
-            )
-            
-            if missing_slots:
-                # Generate clarifying question
-                reply_text = self.intent_service.generate_clarifying_question(
-                    missing_slots=missing_slots
-                )
-            else:
-                # Run agent with transcript
-                # TODO: Implement actual agent execution when Agno integration is ready
-                # For now, return a placeholder response
-                reply_text = f"I detected your intent as '{intent_result.intent}'. Agent execution will be implemented with Agno integration."
-            
-            # Save session state
-            await self.session_service.save_session_state(
-                session_id=session_id,
-                state=session_state
-            )
+            reply_text = agent_result.reply_text or "I'm still thinking about that."
             
             # Write audit log for response
             await self.audit_repo.create_audit_log(
@@ -388,7 +340,7 @@ class BookingService:
                 event_type="chat_response",
                 payload={
                     "transcript": transcript,
-                    "reply_text": reply_text
+                    "reply_text": reply_text,
                 }
             )
             

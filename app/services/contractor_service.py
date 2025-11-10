@@ -199,6 +199,42 @@ class ContractorService:
         
         # All retries exhausted
         raise last_exception
+
+    async def list_specializations(
+        self,
+        trace_id: str,
+        session_id: str,
+        cache_ttl_secs: int = 600
+    ) -> dict[str, Any]:
+        """Return all available specializations with light caching."""
+
+        cache_key = "cache:reference:specializations"
+        cached_value = await self.redis.get(cache_key)
+
+        if cached_value:
+            try:
+                data = json.loads(cached_value)
+                await self.audit_repo.create_audit_log(
+                    trace_id=trace_id,
+                    session_id=session_id,
+                    event_type="specialization_list_cache_hit",
+                    payload={"result_count": len(data)}
+                )
+                return {"specializations": data, "cached": True}
+            except json.JSONDecodeError:
+                pass
+
+        records = await self.contractor_repo.list_specializations()
+        await self.redis.set(cache_key, json.dumps(records), ex=cache_ttl_secs)
+
+        await self.audit_repo.create_audit_log(
+            trace_id=trace_id,
+            session_id=session_id,
+            event_type="specialization_list_cache_miss",
+            payload={"result_count": len(records)}
+        )
+
+        return {"specializations": records, "cached": False}
     
     async def calculate_quote(
         self,

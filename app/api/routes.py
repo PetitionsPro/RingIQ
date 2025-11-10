@@ -10,7 +10,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.services.booking_service import BookingService, SessionLockedException
-from app.dependencies import get_booking_service, get_agent
+from app.dependencies import get_booking_service, get_agent_service
+from app.services.agent_service import AgentService
 
 
 # Configure structured logging
@@ -50,7 +51,7 @@ router = APIRouter()
 async def chat_message(
     req: ChatRequest,
     booking_service: BookingService = Depends(get_booking_service),
-    agent = Depends(get_agent)
+    agent_service: AgentService = Depends(get_agent_service)
 ) -> ChatResponse:
     """Handle chat message from voice interface.
     
@@ -95,7 +96,7 @@ async def chat_message(
             transcript=req.transcript,
             user_id=req.user_id,
             trace_id=trace_id,
-            agent=agent
+            agent_service=agent_service
         )
         
         # Log successful response

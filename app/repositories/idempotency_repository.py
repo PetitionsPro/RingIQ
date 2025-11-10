@@ -3,6 +3,7 @@
 Handles idempotency cache for preventing duplicate operations.
 """
 
+import json
 from typing import Any
 
 from app.db import Database
@@ -46,8 +47,15 @@ class IdempotencyRepository:
         
         if row is None:
             return None
-        
-        return dict(row)
+
+        record = dict(row)
+        if record.get("response") is not None:
+            try:
+                record["response"] = json.loads(record["response"])
+            except (TypeError, json.JSONDecodeError):
+                pass
+
+        return record
     
     async def store_response(
         self,
@@ -67,5 +75,6 @@ class IdempotencyRepository:
             ) VALUES ($1, $2)
             ON CONFLICT (idem_key) DO NOTHING
         """
-        
-        await self.db.execute(query, idem_key, response)
+
+        response_json = json.dumps(response)
+        await self.db.execute(query, idem_key, response_json)

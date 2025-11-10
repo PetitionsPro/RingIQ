@@ -42,6 +42,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       LOCK_TTL_MS: 5000
       HOLD_TTL_SECS: 120
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
     ports:
       - "8000:8000"
     volumes:

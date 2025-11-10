@@ -19,10 +19,10 @@ from app.repositories.audit_repository import AuditRepository
 
 # Service imports
 from app.services.session_service import SessionService
-from app.services.intent_service import IntentService
 from app.services.contractor_service import ContractorService
 from app.services.hold_service import HoldService
 from app.services.booking_service import BookingService
+from app.services.agent_service import AgentService
 
 # Agent imports
 from app.agent.agent_setup import create_booking_agent
@@ -118,15 +118,6 @@ def get_session_service() -> SessionService:
     return SessionService(get_redis())
 
 
-def get_intent_service() -> IntentService:
-    """Create IntentService instance.
-    
-    Returns:
-        IntentService (no dependencies)
-    """
-    return IntentService()
-
-
 def get_contractor_service() -> ContractorService:
     """Create ContractorService instance.
     
@@ -153,6 +144,7 @@ def get_hold_service() -> HoldService:
     )
 
 
+@lru_cache(maxsize=1)
 def get_booking_service() -> BookingService:
     """Create BookingService instance.
     
@@ -165,8 +157,6 @@ def get_booking_service() -> BookingService:
         contractor_repo=get_contractor_repo(),
         idempotency_repo=get_idempotency_repo(),
         audit_repo=get_audit_repo(),
-        session_service=get_session_service(),
-        intent_service=get_intent_service(),
         redis=get_redis()
     )
 
@@ -184,8 +174,18 @@ def get_agent():
         
     Requirements: 14.1
     """
-    return create_booking_agent(
+    return create_booking_agent()
+
+
+@lru_cache(maxsize=1)
+def get_agent_service() -> AgentService:
+    """Create or return the shared AgentService instance."""
+
+    return AgentService(
+        agent=get_agent(),
         contractor_service=get_contractor_service(),
         hold_service=get_hold_service(),
-        booking_service=get_booking_service()
+        booking_service=get_booking_service(),
+        session_service=get_session_service(),
+        audit_repo=get_audit_repo(),
     )

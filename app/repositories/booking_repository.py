@@ -3,6 +3,7 @@
 Handles booking creation and queries.
 """
 
+import json
 from typing import Any
 
 from app.db import Database
@@ -65,21 +66,43 @@ class BookingRepository:
                 updated_at
         """
         
+        payload_json = json.dumps(booking_data.get("payload", {}))
+
+        amount_value = float(booking_data["amount"])
+
         row = await self.db.fetchrow(
             query,
             booking_data["booking_ref"],
             booking_data["contractor_id"],
             booking_data["user_id"],
             booking_data["specialization_id"],
-            booking_data["payload"],
-            booking_data["amount"],
+            payload_json,
+            amount_value,
             booking_data.get("currency", "USD"),
             booking_data.get("status", "PENDING"),
             booking_data["start_ts"],
             booking_data["end_ts"]
         )
         
-        return dict(row)
+        record = dict(row)
+        if record.get("id") is not None:
+            record["id"] = str(record["id"])
+        if record.get("contractor_id") is not None:
+            record["contractor_id"] = str(record["contractor_id"])
+        if record.get("user_id") is not None:
+            record["user_id"] = str(record["user_id"])
+        if record.get("specialization_id") is not None:
+            record["specialization_id"] = str(record["specialization_id"])
+        if record.get("payload") is not None:
+            try:
+                record["payload"] = json.loads(record["payload"])
+            except (TypeError, json.JSONDecodeError):
+                pass
+
+        if record.get("amount") is not None:
+            record["amount"] = float(record["amount"])
+
+        return record
     
     async def find_by_ref(
         self,
@@ -116,8 +139,26 @@ class BookingRepository:
         
         if row is None:
             return None
-        
-        return dict(row)
+
+        record = dict(row)
+        if record.get("id") is not None:
+            record["id"] = str(record["id"])
+        if record.get("contractor_id") is not None:
+            record["contractor_id"] = str(record["contractor_id"])
+        if record.get("user_id") is not None:
+            record["user_id"] = str(record["user_id"])
+        if record.get("specialization_id") is not None:
+            record["specialization_id"] = str(record["specialization_id"])
+        if record.get("payload") is not None:
+            try:
+                record["payload"] = json.loads(record["payload"])
+            except (TypeError, json.JSONDecodeError):
+                pass
+
+        if record.get("amount") is not None:
+            record["amount"] = float(record["amount"])
+
+        return record
     
     async def find_by_user(
         self,
@@ -152,5 +193,25 @@ class BookingRepository:
         """
         
         rows = await self.db.fetch(query, user_id)
-        
-        return [dict(row) for row in rows]
+
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            record = dict(row)
+            if record.get("id") is not None:
+                record["id"] = str(record["id"])
+            if record.get("contractor_id") is not None:
+                record["contractor_id"] = str(record["contractor_id"])
+            if record.get("user_id") is not None:
+                record["user_id"] = str(record["user_id"])
+            if record.get("specialization_id") is not None:
+                record["specialization_id"] = str(record["specialization_id"])
+            if record.get("payload") is not None:
+                try:
+                    record["payload"] = json.loads(record["payload"])
+                except (TypeError, json.JSONDecodeError):
+                    pass
+            if record.get("amount") is not None:
+                record["amount"] = float(record["amount"])
+            results.append(record)
+
+        return results

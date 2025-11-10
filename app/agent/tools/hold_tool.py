@@ -1,154 +1,86 @@
-"""Hold management tools for agent.
+"""Hold management tool definitions for the booking agent."""
 
-Exposes hold creation and cancellation functionality to the AI agent with
-structured input/output schemas.
-"""
+from __future__ import annotations
 
-from datetime import datetime
-from typing import Any
-from pydantic import BaseModel, Field
+from typing import Any, TYPE_CHECKING
 
-from app.services.hold_service import HoldService
+from agno.run import RunContext
+from agno.tools import tool
 
-
-class HoldInput(BaseModel):
-    """Input schema for hold creation tool."""
-    
-    contractor_id: str = Field(
-        description="Contractor UUID to hold"
-    )
-    user_id: str = Field(
-        description="User UUID creating the hold"
-    )
-    payload: dict[str, Any] = Field(
-        description="Additional hold data"
-    )
-    ttl_secs: int = Field(
-        default=120,
-        description="Time-to-live in seconds"
-    )
-    trace_id: str = Field(
-        description="Unique trace identifier for request"
-    )
-    session_id: str = Field(
-        description="Session identifier"
-    )
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from app.services.hold_service import HoldService
 
 
-class HoldOutput(BaseModel):
-    """Output schema for hold creation tool."""
-    
-    ok: bool = Field(
-        description="Whether hold was successfully created"
-    )
-    hold_token: str | None = Field(
-        description="Unique hold token if successful"
-    )
-    expires_at: datetime | None = Field(
-        description="Expiration timestamp if successful"
-    )
-    held_by: str | None = Field(
-        description="User ID who holds the contractor if failed"
+@tool(
+    name="create_hold",
+    description=
+    "Place a temporary hold on a contractor once the user requests to reserve them.",
+)
+async def create_hold(
+    run_context: RunContext,
+    contractor_id: str,
+    user_id: str | None = None,
+    ttl_secs: int | None = None,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Reserve a contractor slot and update the session state."""
+
+    hold_service: "HoldService" = run_context.dependencies["hold_service"]
+    default_ttl = run_context.dependencies.get("hold_ttl_secs")
+    resolved_ttl = ttl_secs or default_ttl or 120
+    resolved_user_id = user_id or run_context.user_id or "anonymous_user"
+    trace_id = run_context.dependencies.get("trace_id", "agent-run")
+    session_id = run_context.session_id or "unknown-session"
+    hold_payload = dict(payload or {})
+    hold_payload.setdefault("source", "voice_agent")
+
+    result = await hold_service.create_hold(
+        contractor_id=contractor_id,
+        user_id=resolved_user_id,
+        payload=hold_payload,
+        ttl_secs=resolved_ttl,
+        trace_id=trace_id,
+        session_id=session_id,
     )
 
+    slots = run_context.session_state.setdefault("slots", {})
+    slots["contractor_id"] = contractor_id
 
-class CancelHoldInput(BaseModel):
-    """Input schema for hold cancellation tool."""
-    
-    hold_token: str = Field(
-        description="Unique hold token to cancel"
+    if result.get("ok"):
+        run_context.session_state["active_hold"] = {
+            "hold_token": result["hold_token"],
+            "contractor_id": contractor_id,
+            "expires_at": result.get("expires_at").isoformat()
+            if result.get("expires_at")
+            else None,
+        }
+    else:
+        run_context.session_state.pop("active_hold", None)
+
+    return result
+
+
+@tool(
+    name="cancel_hold",
+    description="Cancel an existing contractor hold when the user backs out.",
+)
+async def cancel_hold(
+    run_context: RunContext,
+    hold_token: str,
+) -> dict[str, Any]:
+    """Cancel the active hold and clear it from session state."""
+
+    hold_service: "HoldService" = run_context.dependencies["hold_service"]
+    trace_id = run_context.dependencies.get("trace_id", "agent-run")
+    session_id = run_context.session_id or "unknown-session"
+
+    result = await hold_service.cancel_hold(
+        hold_token=hold_token,
+        trace_id=trace_id,
+        session_id=session_id,
     )
-    trace_id: str = Field(
-        description="Unique trace identifier for request"
-    )
-    session_id: str = Field(
-        description="Session identifier"
-    )
 
+    if result.get("ok"):
+        run_context.session_state.pop("active_hold", None)
 
-class CancelHoldOutput(BaseModel):
-    """Output schema for hold cancellation tool."""
-    
-    ok: bool = Field(
-        description="Whether hold was successfully cancelled"
-    )
-    message: str = Field(
-        description="Human-readable status message"
-    )
-
-
-class HoldTool:
-    """Tool for creating temporary contractor holds.
-    
-    Thin wrapper that delegates to HoldService.
-    
-    Requirements: 3.1, 3.2
-    """
-    
-    def __init__(self, hold_service: HoldService):
-        """Initialize tool with service dependency.
-        
-        Args:
-            hold_service: Service for hold operations
-        """
-        self.hold_service = hold_service
-    
-    async def execute(
-        self,
-        input: HoldInput
-    ) -> HoldOutput:
-        """Execute hold creation.
-        
-        Args:
-            input: Structured input with hold parameters
-            
-        Returns:
-            Structured output with hold status and token
-        """
-        result = await self.hold_service.create_hold(
-            contractor_id=input.contractor_id,
-            user_id=input.user_id,
-            payload=input.payload,
-            ttl_secs=input.ttl_secs,
-            trace_id=input.trace_id,
-            session_id=input.session_id
-        )
-        
-        return HoldOutput(**result)
-
-
-class CancelHoldTool:
-    """Tool for cancelling existing holds.
-    
-    Thin wrapper that delegates to HoldService.
-    
-    Requirements: 4.1, 4.2
-    """
-    
-    def __init__(self, hold_service: HoldService):
-        """Initialize tool with service dependency.
-        
-        Args:
-            hold_service: Service for hold operations
-        """
-        self.hold_service = hold_service
-    
-    async def execute(
-        self,
-        input: CancelHoldInput
-    ) -> CancelHoldOutput:
-        """Execute hold cancellation.
-        
-        Args:
-            input: Structured input with hold token
-            
-        Returns:
-            Structured output with cancellation status
-        """
-        result = await self.hold_service.cancel_hold(
-            hold_token=input.hold_token,
-            trace_id=input.trace_id,
-            session_id=input.session_id
-        )
-        
-        return CancelHoldOutput(**result)
+    return result

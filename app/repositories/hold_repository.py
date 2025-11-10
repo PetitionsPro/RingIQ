@@ -3,6 +3,7 @@
 Handles hold creation, queries, and status updates.
 """
 
+import json
 from typing import Any
 
 from app.db import Database
@@ -53,17 +54,26 @@ class HoldRepository:
                 created_at
         """
         
+        payload_json = json.dumps(hold_data.get("booking_payload", {}))
+
         row = await self.db.fetchrow(
             query,
             hold_data["contractor_id"],
             hold_data["user_id"],
-            hold_data["booking_payload"],
+            payload_json,
             hold_data["hold_token"],
             hold_data.get("status", "HELD"),
             hold_data["expires_at"]
         )
         
-        return dict(row)
+        record = dict(row)
+        if record.get("booking_payload") is not None:
+            try:
+                record["booking_payload"] = json.loads(record["booking_payload"])
+            except (TypeError, json.JSONDecodeError):
+                pass
+
+        return record
     
     async def find_by_token(
         self,
@@ -95,8 +105,15 @@ class HoldRepository:
         
         if row is None:
             return None
-        
-        return dict(row)
+
+        record = dict(row)
+        if record.get("booking_payload") is not None:
+            try:
+                record["booking_payload"] = json.loads(record["booking_payload"])
+            except (TypeError, json.JSONDecodeError):
+                pass
+
+        return record
     
     async def update_status(
         self,

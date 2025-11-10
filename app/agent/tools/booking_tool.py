@@ -1,161 +1,111 @@
-"""Booking management tools for agent.
+"""Booking management tool definitions for the booking agent."""
 
-Exposes booking confirmation and status query functionality to the AI agent
-with structured input/output schemas.
-"""
+from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
-from pydantic import BaseModel, Field
+from typing import Any, TYPE_CHECKING
+from uuid import uuid4
 
-from app.services.booking_service import BookingService
+from agno.run import RunContext
+from agno.tools import tool
 
-
-class BookingInput(BaseModel):
-    """Input schema for booking confirmation tool."""
-    
-    idem_key: str = Field(
-        description="Unique idempotency key (REQUIRED)"
-    )
-    user_id: str = Field(
-        description="User UUID"
-    )
-    contractor_id: str = Field(
-        description="Contractor UUID"
-    )
-    specialization_id: str = Field(
-        description="Specialization ID"
-    )
-    start_ts: datetime = Field(
-        description="Booking start timestamp"
-    )
-    end_ts: datetime = Field(
-        description="Booking end timestamp"
-    )
-    payload: dict[str, Any] = Field(
-        description="Additional booking data"
-    )
-    trace_id: str = Field(
-        description="Unique trace identifier for request"
-    )
-    session_id: str = Field(
-        description="Session identifier"
-    )
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from app.services.booking_service import BookingService
 
 
-class BookingOutput(BaseModel):
-    """Output schema for booking confirmation tool."""
-    
-    ok: bool = Field(
-        description="Whether booking was successfully confirmed"
+def _parse_iso_timestamp(value: str) -> datetime:
+    """Parse ISO formatted timestamps for booking windows."""
+
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError as exc:  # Simple validation for LLM supplied values
+        raise ValueError("Timestamps must be ISO-8601 formatted strings") from exc
+
+
+@tool(
+    name="confirm_booking",
+    description=(
+        "Confirm a booking after the user explicitly authorizes it. Ensure"
+        " a hold exists and collect start/end times before calling."
+    ),
+)
+async def confirm_booking(
+    run_context: RunContext,
+    contractor_id: str,
+    specialization_id: str,
+    start_iso: str,
+    end_iso: str,
+    payload: dict[str, Any] | None = None,
+    user_id: str | None = None,
+    hold_token: str | None = None,
+    idem_key: str | None = None,
+) -> dict[str, Any]:
+    """Finalize a booking and persist the outcome."""
+
+    booking_service: "BookingService" = run_context.dependencies["booking_service"]
+    trace_id = run_context.dependencies.get("trace_id", "agent-run")
+    session_id = run_context.session_id or "unknown-session"
+    resolved_user_id = user_id or run_context.user_id or "anonymous_user"
+    start_ts = _parse_iso_timestamp(start_iso)
+    end_ts = _parse_iso_timestamp(end_iso)
+
+    booking_payload = dict(payload or {})
+    if hold_token:
+        booking_payload.setdefault("hold_token", hold_token)
+    else:
+        active_hold = run_context.session_state.get("active_hold")
+        if isinstance(active_hold, dict) and active_hold.get("hold_token"):
+            booking_payload.setdefault("hold_token", active_hold["hold_token"])
+
+    result = await booking_service.confirm_booking(
+        idem_key=idem_key or uuid4().hex,
+        user_id=resolved_user_id,
+        contractor_id=contractor_id,
+        specialization_id=specialization_id,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        payload=booking_payload,
+        trace_id=trace_id,
+        session_id=session_id,
     )
-    booking_id: str | None = Field(
-        description="Booking UUID if successful"
+
+    if result.get("ok"):
+        run_context.session_state["last_booking"] = {
+            "booking_id": result.get("booking_id"),
+            "booking_ref": result.get("booking_ref"),
+            "contractor_id": contractor_id,
+            "start_iso": start_iso,
+            "end_iso": end_iso,
+        }
+        run_context.session_state.pop("active_hold", None)
+    else:
+        last_booking = run_context.session_state.get("last_booking")
+        if not isinstance(last_booking, dict):
+            last_booking = {}
+            run_context.session_state["last_booking"] = last_booking
+        last_booking["error"] = result.get("error")
+
+    return result
+
+
+@tool(
+    name="booking_status",
+    description="Retrieve booking information by reference or for the current user.",
+)
+async def booking_status(
+    run_context: RunContext,
+    booking_ref: str | None = None,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """Check existing booking records."""
+
+    booking_service: "BookingService" = run_context.dependencies["booking_service"]
+    resolved_user_id = user_id or run_context.user_id
+
+    result = await booking_service.query_booking_status(
+        booking_ref=booking_ref,
+        user_id=resolved_user_id,
     )
-    booking_ref: str | None = Field(
-        description="Human-readable booking reference if successful"
-    )
-    error: str | None = Field(
-        description="Error code if failed (e.g., 'booking_conflict')"
-    )
 
-
-class BookingStatusInput(BaseModel):
-    """Input schema for booking status query tool."""
-    
-    booking_ref: str | None = Field(
-        default=None,
-        description="Optional booking reference to query specific booking"
-    )
-    user_id: str | None = Field(
-        default=None,
-        description="Optional user ID to query all user bookings"
-    )
-
-
-class BookingStatusOutput(BaseModel):
-    """Output schema for booking status query tool."""
-    
-    bookings: list[dict[str, Any]] = Field(
-        description="List of booking records"
-    )
-
-
-class BookingTool:
-    """Tool for confirming bookings.
-    
-    Thin wrapper that delegates to BookingService.
-    CRITICAL: Should only be called when user explicitly confirms.
-    
-    Requirements: 5.1, 5.2, 14.3
-    """
-    
-    def __init__(self, booking_service: BookingService):
-        """Initialize tool with service dependency.
-        
-        Args:
-            booking_service: Service for booking operations
-        """
-        self.booking_service = booking_service
-    
-    async def execute(
-        self,
-        input: BookingInput
-    ) -> BookingOutput:
-        """Execute booking confirmation.
-        
-        Args:
-            input: Structured input with booking parameters
-            
-        Returns:
-            Structured output with booking status and reference
-        """
-        result = await self.booking_service.confirm_booking(
-            idem_key=input.idem_key,
-            user_id=input.user_id,
-            contractor_id=input.contractor_id,
-            specialization_id=input.specialization_id,
-            start_ts=input.start_ts,
-            end_ts=input.end_ts,
-            payload=input.payload,
-            trace_id=input.trace_id,
-            session_id=input.session_id
-        )
-        
-        return BookingOutput(**result)
-
-
-class BookingStatusTool:
-    """Tool for querying booking status.
-    
-    Thin wrapper that delegates to BookingService.
-    
-    Requirements: 5.4, 14.3
-    """
-    
-    def __init__(self, booking_service: BookingService):
-        """Initialize tool with service dependency.
-        
-        Args:
-            booking_service: Service for booking operations
-        """
-        self.booking_service = booking_service
-    
-    async def execute(
-        self,
-        input: BookingStatusInput
-    ) -> BookingStatusOutput:
-        """Execute booking status query.
-        
-        Args:
-            input: Structured input with query parameters
-            
-        Returns:
-            Structured output with booking list
-        """
-        result = await self.booking_service.query_booking_status(
-            booking_ref=input.booking_ref,
-            user_id=input.user_id
-        )
-        
-        return BookingStatusOutput(**result)
+    run_context.session_state["last_booking_lookup"] = result
+    return result
