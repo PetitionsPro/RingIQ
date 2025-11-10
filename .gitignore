@@ -1,5 +1,6 @@
 # Kiro IDE
 .kiro/
+.github/
 
 # Python
 __pycache__/
@@ -144,3 +145,6 @@ dump.rdb
 
 # PostgreSQL
 *.sql.bak
+
+
+docs/
