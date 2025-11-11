@@ -1,7 +1,7 @@
 """Dependency injection factories for FastAPI.
 
 Provides singleton instances and factory functions for all application
-dependencies including database, Redis, repositories, services, and agent.
+dependencies including database, Redis, repositories, and services.
 """
 
 from functools import lru_cache
@@ -22,11 +22,7 @@ from app.services.session_service import SessionService
 from app.services.contractor_service import ContractorService
 from app.services.hold_service import HoldService
 from app.services.booking_service import BookingService
-from app.services.agent_service import AgentService
 from app.services.intent_service import IntentService
-
-# Agent imports
-from app.agent.agent_setup import create_booking_agent
 
 
 # Singletons
@@ -174,31 +170,3 @@ def get_booking_service() -> BookingService:
     )
 
 
-# Agent factory
-
-@lru_cache(maxsize=1)
-def get_agent():
-    """Create or return cached BookingAgent instance.
-    
-    Uses lru_cache to ensure single agent instance is reused.
-    
-    Returns:
-        Configured BookingAgent with all tools
-        
-    Requirements: 14.1
-    """
-    return create_booking_agent()
-
-
-@lru_cache(maxsize=1)
-def get_agent_service() -> AgentService:
-    """Create or return the shared AgentService instance."""
-
-    return AgentService(
-        agent=get_agent(),
-        contractor_service=get_contractor_service(),
-        hold_service=get_hold_service(),
-        booking_service=get_booking_service(),
-        session_service=get_session_service(),
-        audit_repo=get_audit_repo(),
-    )
