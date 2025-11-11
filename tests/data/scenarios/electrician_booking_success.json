@@ -1,0 +1,70 @@
+{
+  "name": "electrician_booking_success",
+  "session_id": "scenario-electrician",
+  "user_id": "user-electrician",
+  "contractors": {
+    "providers": [
+      {
+        "contractor_id": "contractor-123",
+        "display_name": "Sarah Lee",
+        "hourly_rate": 95.0,
+        "rating": 4.9
+      }
+    ],
+    "quote": {
+      "amount": 190.0,
+      "currency": "USD",
+      "breakdown": {
+        "hourly_rate": 95.0,
+        "quantity": 2.0,
+        "unit": "hour"
+      }
+    }
+  },
+  "hold": {
+    "ok": true,
+    "hold_token": "hold-token-123",
+    "expires_at": "2030-01-01T00:00:00"
+  },
+  "steps": [
+    {
+      "transcript": "I need an electrician in Los Angeles",
+      "expect_contains": [
+        "latest quote",
+        "Sarah Lee"
+      ],
+      "expect_stage": "quote_presented"
+    },
+    {
+      "transcript": "can you hold that contractor",
+      "expect_contains": [
+        "placed a hold"
+      ],
+      "expect_stage": "hold_placed"
+    },
+    {
+      "transcript": "schedule it on January 5 2030 at 3pm",
+      "expect_contains": [
+        "January 05 at 03:00 PM",
+        "Should I go ahead and confirm"
+      ],
+      "expect_stage": "awaiting_booking_confirmation"
+    },
+    {
+      "transcript": "confirm",
+      "expect_contains": [
+        "Your booking is confirmed"
+      ],
+      "expect_stage": "booking_confirmed"
+    }
+  ],
+  "expect_final_stage": "booking_confirmed",
+  "expect_final_slots": {
+    "specialization": "electrical",
+    "area": "Los Angeles",
+    "contractor_id": "contractor-123",
+    "hold_token": "hold-token-123",
+    "scheduled_date": "2030-01-05",
+    "booking_ref": "*"
+  }
+}

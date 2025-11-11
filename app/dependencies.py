@@ -23,6 +23,7 @@ from app.services.contractor_service import ContractorService
 from app.services.hold_service import HoldService
 from app.services.booking_service import BookingService
 from app.services.agent_service import AgentService
+from app.services.intent_service import IntentService
 
 # Agent imports
 from app.agent.agent_setup import create_booking_agent
@@ -109,6 +110,7 @@ def get_audit_repo() -> AuditRepository:
 
 # Service factories
 
+@lru_cache(maxsize=1)
 def get_session_service() -> SessionService:
     """Create SessionService instance.
     
@@ -116,6 +118,13 @@ def get_session_service() -> SessionService:
         SessionService with Redis dependency
     """
     return SessionService(get_redis())
+
+
+@lru_cache(maxsize=1)
+def get_intent_service() -> IntentService:
+    """Create IntentService instance."""
+
+    return IntentService()
 
 
 def get_contractor_service() -> ContractorService:
@@ -157,7 +166,11 @@ def get_booking_service() -> BookingService:
         contractor_repo=get_contractor_repo(),
         idempotency_repo=get_idempotency_repo(),
         audit_repo=get_audit_repo(),
-        redis=get_redis()
+        redis=get_redis(),
+        session_service=get_session_service(),
+        intent_service=get_intent_service(),
+        contractor_service=get_contractor_service(),
+        hold_service=get_hold_service(),
     )
 
 

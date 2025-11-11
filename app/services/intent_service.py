@@ -8,6 +8,9 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+import dateparser
+from dateparser.search import search_dates
+
 
 @dataclass
 class IntentResult:
@@ -45,6 +48,11 @@ class IntentService:
     QUOTE_PATTERN = re.compile(
         r'\b(how\s*much|cost|price|quote)\b',
         re.IGNORECASE
+    )
+
+    HOLD_PATTERN = re.compile(
+        r"\b(hold|reserve|put\s*(?:me\s*)?on\s*hold|lock\s*(?:it|that))\b",
+        re.IGNORECASE,
     )
     
     async def detect_intent_and_slots(
@@ -91,13 +99,13 @@ class IntentService:
         Returns:
             IntentResult with detected intent, slots, and confidence
         """
-        slots = {}
+        slots = self._extract_schedule_slot(transcript)
         
         # Check for confirmation intent
         if self.CONFIRMATION_PATTERN.search(transcript):
             return IntentResult(
                 intent="confirmation",
-                slots={},
+                slots=slots,
                 confidence=0.95
             )
         
@@ -105,7 +113,7 @@ class IntentService:
         if self.CANCELLATION_PATTERN.search(transcript):
             return IntentResult(
                 intent="cancellation",
-                slots={},
+                slots=slots,
                 confidence=0.95
             )
         
@@ -115,6 +123,14 @@ class IntentService:
                 intent="quote",
                 slots=slots,
                 confidence=0.85
+            )
+
+        # Check for hold intent requests
+        if self.HOLD_PATTERN.search(transcript):
+            return IntentResult(
+                intent="hold",
+                slots=slots,
+                confidence=0.8,
             )
         
         # Check for search intent and extract slots
@@ -130,7 +146,7 @@ class IntentService:
         # Default to unknown intent with low confidence
         return IntentResult(
             intent="unknown",
-            slots={},
+            slots=slots,
             confidence=0.3
         )
     
@@ -166,7 +182,7 @@ class IntentService:
         # Try to extract location/area
         # Look for patterns like "in [location]" or "near [location]"
         location_match = re.search(
-            r'\b(?:in|near|around)\s+([a-zA-Z\s]+?)(?:\s|$|,|\.|!|\?)',
+            r'\b(?:in|near|around)\s+([a-zA-Z]+(?:\s+[a-zA-Z]+)*)',
             transcript,
             re.IGNORECASE
         )
@@ -175,7 +191,73 @@ class IntentService:
             if area:
                 slots["area"] = area
         
+        slots.update(self._extract_schedule_slot(transcript))
+
         return slots
+
+    def _extract_schedule_slot(self, transcript: str) -> dict[str, Any]:
+        """Attempt to normalize schedule information from transcript text."""
+
+        if not self._contains_schedule_hint(transcript):
+            return {}
+
+        parsed_dt = dateparser.parse(
+            transcript,
+            settings={
+                "PREFER_DATES_FROM": "future",
+                "RETURN_AS_TIMEZONE_AWARE": True,
+            },
+        )
+
+        matched_phrase = transcript.strip()
+
+        if parsed_dt is None:
+            matches = search_dates(
+                transcript,
+                settings={
+                    "PREFER_DATES_FROM": "future",
+                    "RETURN_AS_TIMEZONE_AWARE": True,
+                },
+            )
+            if not matches:
+                return {}
+
+            matched_phrase, parsed_dt = matches[0]
+
+        if parsed_dt is None:
+            return {}
+
+        return {
+            "scheduled_phrase": matched_phrase.strip(),
+            "scheduled_start_iso": parsed_dt.isoformat(),
+            "scheduled_date": parsed_dt.strftime("%Y-%m-%d"),
+            "scheduled_time": parsed_dt.strftime("%H:%M"),
+        }
+
+    @staticmethod
+    def _contains_schedule_hint(transcript: str) -> bool:
+        """Simple heuristic to determine if schedule details might be included."""
+
+        lowered = transcript.lower()
+        keywords = (
+            "today",
+            "tomorrow",
+            "next",
+            "am",
+            "pm",
+            "morning",
+            "afternoon",
+            "evening",
+            "tonight",
+            "this ",
+            " on ",
+            " at ",
+        )
+        if any(keyword in lowered for keyword in keywords):
+            return True
+
+        digit_time_pattern = re.compile(r"\b\d{1,2}(:\d{2})?\s*(am|pm)?\b", re.IGNORECASE)
+        return bool(digit_time_pattern.search(transcript))
     
     def missing_slots_for_intent(
         self,

@@ -1,0 +1,28 @@
+{
+  "name": "plumbing_no_availability",
+  "session_id": "scenario-plumbing",
+  "user_id": "user-plumbing",
+  "contractors": {
+    "providers": [],
+    "quote": {}
+  },
+  "hold": {
+    "ok": false,
+    "hold_token": null,
+    "expires_at": null
+  },
+  "steps": [
+    {
+      "transcript": "I need a plumber in Smallville",
+      "expect_contains": [
+        "couldn't find"
+      ],
+      "expect_stage": "intent_identification"
+    }
+  ],
+  "expect_final_stage": "intent_identification",
+  "expect_final_slots": {
+    "specialization": "plumbing",
+    "area": "Smallville"
+  }
+}
