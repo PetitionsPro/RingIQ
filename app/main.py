@@ -12,13 +12,49 @@ from app.api import routes
 from app.dependencies import get_db, get_redis
 from app.config import settings
 
-
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+# LangSmith tracing integration - MUST be initialized before creating agents
+try:
+    from openinference.instrumentation.agno import AgnoInstrumentor
+    from opentelemetry import trace as trace_api
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    
+    if settings.LANGSMITH_API_KEY:
+        # Configure the tracer provider for LangSmith
+        headers = {
+            "x-api-key": settings.LANGSMITH_API_KEY,
+            "Langsmith-Project": settings.LANGSMITH_PROJECT,
+        }
+        
+        tracer_provider = TracerProvider()
+        tracer_provider.add_span_processor(
+            SimpleSpanProcessor(
+                OTLPSpanExporter(
+                    endpoint=settings.LANGSMITH_ENDPOINT,
+                    headers=headers
+                )
+            )
+        )
+        trace_api.set_tracer_provider(tracer_provider=tracer_provider)
+        
+        # Start instrumenting Agno BEFORE any agents are created
+        AgnoInstrumentor().instrument()
+        
+        logger.info(f"LangSmith tracing initialized (Project: {settings.LANGSMITH_PROJECT})")
+    else:
+        logger.info("LangSmith API key not configured. Skipping tracing.")
+except ImportError:
+    logger.info("LangSmith packages not installed.")
+except Exception as e:
+    logger.warning(f"LangSmith initialization failed: {e}")
 
 
 @asynccontextmanager

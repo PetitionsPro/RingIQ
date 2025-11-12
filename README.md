@@ -9,6 +9,7 @@ A FastAPI-based backend system for voice-driven booking of home-services contrac
 - PostgreSQL for persistent data storage
 - Agno agent framework for conversational AI
 - Idempotent operations and conflict prevention
+- AgentOps observability for workflow tracking and debugging
 
 ## Prerequisites
 
@@ -28,7 +29,7 @@ A FastAPI-based backend system for voice-driven booking of home-services contrac
    cp .env.example .env
    ```
    
-   Edit `.env` and configure any required API keys (AGNO_CONFIG, DEEPGRAM_KEY, GOOGLE_TTS_KEY)
+   Edit `.env` and configure any required API keys (AGNO_CONFIG, AGENTOPS_API_KEY, DEEPGRAM_KEY, GOOGLE_TTS_KEY)
 
 3. **Start all services with Docker Compose**
    ```bash
@@ -254,6 +255,28 @@ If you see "Session busy" errors frequently:
 2. **Verify Redis is responding quickly**
 3. **Check application logs for stuck operations**
 
+## Observability
+
+The system includes **LangSmith** integration for comprehensive LLM tracing and monitoring using OpenTelemetry.
+
+**Quick Start**: See [LANGSMITH_INTEGRATION_COMPLETE.md](LANGSMITH_INTEGRATION_COMPLETE.md)
+
+**Features**:
+- Automatic tracing of all Agno agent LLM calls
+- Full prompt and response logging
+- Token usage and cost tracking
+- Performance metrics and latency analysis
+- Error tracking with full context
+- Industry-standard OpenTelemetry instrumentation
+
+**Setup**: Add your LangSmith API key to `.env`:
+```bash
+LANGSMITH_API_KEY=your-key-here
+LANGSMITH_PROJECT=voice-booking-mvp
+```
+
+View traces at [https://smith.langchain.com/](https://smith.langchain.com/)
+
 ## Architecture
 
 The application follows a clean layered architecture:
@@ -453,6 +476,9 @@ For detailed deployment instructions including cloud platforms (AWS, GCP, Azure)
 | `LOCK_TTL_MS` | No | 5000 | Session lock timeout in milliseconds |
 | `HOLD_TTL_SECS` | No | 120 | Hold expiration time in seconds |
 | `AGNO_CONFIG` | No | - | Agno agent configuration |
+| `OPENAI_API_KEY` | Yes | - | OpenAI API key for LLM (GPT-4o-mini) |
+| `LANGSMITH_API_KEY` | No | - | LangSmith API key for tracing |
+| `LANGSMITH_PROJECT` | No | voice-booking-mvp | LangSmith project name |
 | `DEEPGRAM_KEY` | No | - | Deepgram API key for speech-to-text |
 | `GOOGLE_TTS_KEY` | No | - | Google TTS API key |
 | `APP_HOST` | No | 0.0.0.0 | Application host |

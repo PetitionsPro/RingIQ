@@ -16,12 +16,18 @@ class Settings(BaseSettings):
     # Optional settings with defaults
     LOCK_TTL_MS: int = 5000
     HOLD_TTL_SECS: int = 120
-    GEMINI_API_KEY: str
-    MODEL_PROVIDER: str = "google"
+    GEMINI_API_KEY: str | None = None
+    OPENAI_API_KEY: str | None = None
+    MODEL_PROVIDER: str = "openai"
     MODEL_ID: str | None = None
     GEMINI_MODEL_ID: str = "gemini-2.0-flash-lite"
+    OPENAI_MODEL_ID: str = "gpt-4o-mini"
     AGENT_REDIS_URL: str | None = None
     AGNO_CONFIG: str | None = None
+    AGENTOPS_API_KEY: str | None = None
+    LANGSMITH_API_KEY: str | None = None
+    LANGSMITH_PROJECT: str = "voice-booking-mvp"
+    LANGSMITH_ENDPOINT: str = "https://api.smith.langchain.com/otel/v1/traces"
     DEEPGRAM_KEY: str | None = None
     GOOGLE_TTS_KEY: str | None = None
     LOCAL_TIMEZONE: str = "America/Chicago"

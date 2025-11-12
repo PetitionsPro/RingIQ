@@ -117,7 +117,6 @@ class BookingService:
         Returns:
             Dictionary with 'ok', 'booking_id', 'booking_ref', 'error'
             
-        Requirements: 5.2, 5.3, 5.4, 5.5, 6.2, 6.3, 6.4, 8.1, 8.2, 10.1, 10.2
         """
         # Check idempotency cache
         cached = await self.idempotency_repo.get_cached_response(idem_key)
@@ -270,7 +269,6 @@ class BookingService:
         Returns:
             Dictionary with 'bookings' list
             
-        Requirements: 5.4, 14.3
         """
         bookings = []
         

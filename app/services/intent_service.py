@@ -1,15 +1,20 @@
-"""Intent service for hybrid rules-first + LLM fallback intent detection.
+"""Intent service for LLM-based intent detection with structured output.
 
-Detects user intents and extracts slots from transcripts using regex patterns
-with LLM fallback for low-confidence results.
+Detects user intents and extracts slots from transcripts using LLM
+with structured JSON output for reliable parsing.
 """
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
 
 import dateparser
 from dateparser.search import search_dates
+from agno.agent import Agent
+from agno.models.openai import OpenAIChat
+
+from app.config import settings
 
 
 @dataclass
@@ -27,43 +32,40 @@ class IntentResult:
 
 
 class IntentService:
-    """Service for intent detection and slot extraction."""
+    """Service for LLM-based intent detection and slot extraction."""
     
-    # Intent patterns with regex
-    CONFIRMATION_PATTERN = re.compile(
-        r'\b(confirm|yes,?\s*confirm|go\s*ahead)\b',
-        re.IGNORECASE
-    )
+    def __init__(self):
+        """Initialize the intent service with OpenAI LLM agent."""
+        self._agent = None
+        if settings.OPENAI_API_KEY:
+            try:
+                self._agent = Agent(
+                    model=OpenAIChat(
+                        id=settings.OPENAI_MODEL_ID,
+                        api_key=settings.OPENAI_API_KEY
+                    ),
+                    description="Intent detection agent for voice booking system",
+                    instructions=[
+                        "You are an intent classifier for a voice booking system.",
+                        "Analyze user transcripts and identify their intent.",
+                        "Extract relevant information like service type, location, dates, and times.",
+                        "Always respond with valid JSON only, no additional text.",
+                    ],
+                    markdown=False,
+                )
     
-    CANCELLATION_PATTERN = re.compile(
-        r'\b(cancel|stop|nevermind|never\s*mind)\b',
-        re.IGNORECASE
-    )
-    
-    SEARCH_PATTERN = re.compile(
-        r'\b(find|search|looking\s*for|need|want)\b',
-        re.IGNORECASE
-    )
-    
-    QUOTE_PATTERN = re.compile(
-        r'\b(how\s*much|cost|price|quote)\b',
-        re.IGNORECASE
-    )
-
-    HOLD_PATTERN = re.compile(
-        r"\b(hold|reserve|put\s*(?:me\s*)?on\s*hold|lock\s*(?:it|that))\b",
-        re.IGNORECASE,
-    )
+            except Exception as e:
+                print(f"Warning: Failed to initialize OpenAI agent: {e}")
+                self._agent = None
     
     async def detect_intent_and_slots(
         self,
         transcript: str,
         session_state: dict[str, Any]
     ) -> IntentResult:
-        """Hybrid rules-first + LLM fallback intent detection.
+        """LLM-based intent detection with structured output.
         
-        Applies keyword and regex rules before invoking LLM-based detection.
-        Uses LLM fallback only when rule-based detection produces low confidence.
+        Uses OpenAI GPT to classify intent and extract slots from user transcript.
         
         Args:
             transcript: User transcript text
@@ -72,25 +74,126 @@ class IntentService:
         Returns:
             IntentResult with detected intent, slots, and confidence
             
-        Requirements: 11.1, 11.2, 11.3, 11.4, 11.5
         """
-        # Try rules-first approach
-        result = self._detect_with_rules(transcript, session_state)
+        if not self._agent:
+            # Fallback to rules if LLM not available
+            return self._detect_with_rules(transcript, session_state)
         
-        # If confidence is low, use LLM fallback
-        if result.confidence < 0.7:
-            # TODO: Implement LLM fallback when Agno integration is ready
-            # For now, return the rules-based result
-            pass
+        try:
+            # Use LLM for intent detection
+            result = await self._detect_with_llm(transcript, session_state)
+            return result
+        except Exception as e:
+            print(f"LLM intent detection failed: {e}, falling back to rules")
+            return self._detect_with_rules(transcript, session_state)
+    
+    async def _detect_with_llm(
+        self,
+        transcript: str,
+        session_state: dict[str, Any]
+    ) -> IntentResult:
+        """Detect intent using OpenAI LLM with structured output.
         
-        return result
+        Args:
+            transcript: User transcript text
+            session_state: Current session state for context
+            
+        Returns:
+            IntentResult with detected intent, slots, and confidence
+        """
+        current_stage = session_state.get("flow_stage", "intent_identification")
+        existing_slots = session_state.get("slots", {})
+        
+        prompt = f"""Analyze this user message and classify the intent.
+
+User message: "{transcript}"
+
+Current conversation stage: {current_stage}
+Existing context: {json.dumps(existing_slots, indent=2)}
+
+Classify the intent as one of:
+- "search": User wants to find a contractor (plumber, electrician, etc.)
+- "quote": User wants pricing information
+- "hold": User wants to reserve/hold a contractor
+- "confirmation": User confirms a booking (says "confirm", "yes", "go ahead")
+- "cancellation": User wants to cancel (says "cancel", "stop", "nevermind")
+- "status": User asks about booking status
+- "unknown": Intent is unclear
+
+Extract these slots if present:
+- specialization: Service type (plumbing, electrical, carpentry, painting)
+- area: Location/city name
+- scheduled_phrase: Any date/time mentioned
+- contractor_id: If referring to a specific contractor
+
+Respond with ONLY valid JSON in this exact format:
+{{
+  "intent": "search",
+  "confidence": 0.95,
+  "slots": {{
+    "specialization": "plumbing",
+    "area": "Brooklyn"
+  }}
+}}"""
+
+        response = await self._agent.arun(prompt)
+        response_text = response.content.strip()
+        
+        # Try to parse JSON from response
+        try:
+            # Remove markdown code blocks if present
+            if "```json" in response_text:
+                response_text = response_text.split("```json")[1].split("```")[0].strip()
+            elif "```" in response_text:
+                response_text = response_text.split("```")[1].split("```")[0].strip()
+            
+            result_data = json.loads(response_text)
+            
+            intent = result_data.get("intent", "unknown")
+            confidence = float(result_data.get("confidence", 0.7))
+            slots = result_data.get("slots", {})
+            
+            # Post-process schedule slots with dateparser
+            if "scheduled_phrase" in slots or any(
+                keyword in transcript.lower() 
+                for keyword in ["today", "tomorrow", "next", "am", "pm", "at", "on"]
+            ):
+                schedule_slots = self._extract_schedule_slot(transcript)
+                slots.update(schedule_slots)
+            
+            # Map specialization to specialization_id
+            if "specialization" in slots:
+                spec_map = {
+                    "plumbing": "plumbing",
+                    "electrical": "electrical",
+                    "carpentry": "carpentry",
+                    "painting": "painting",
+                }
+                spec = slots["specialization"].lower()
+                for key, value in spec_map.items():
+                    if key in spec:
+                        slots["specialization_id"] = value
+                        slots["specialization"] = value
+                        break
+            
+            return IntentResult(
+                intent=intent,
+                slots=slots,
+                confidence=confidence
+            )
+            
+        except (json.JSONDecodeError, ValueError, KeyError) as e:
+            print(f"Failed to parse LLM response: {e}")
+            print(f"Response was: {response_text}")
+            # Fallback to rules
+            return self._detect_with_rules(transcript, session_state)
     
     def _detect_with_rules(
         self,
         transcript: str,
         session_state: dict[str, Any]
     ) -> IntentResult:
-        """Detect intent using regex patterns and keyword matching.
+        """Fallback rule-based detection when LLM is unavailable.
         
         Args:
             transcript: User transcript text
@@ -99,56 +202,27 @@ class IntentService:
         Returns:
             IntentResult with detected intent, slots, and confidence
         """
+        transcript_lower = transcript.lower()
         slots = self._extract_schedule_slot(transcript)
         
-        # Check for confirmation intent
-        if self.CONFIRMATION_PATTERN.search(transcript):
-            return IntentResult(
-                intent="confirmation",
-                slots=slots,
-                confidence=0.95
-            )
+        # Simple keyword matching as fallback
+        if any(word in transcript_lower for word in ["confirm", "yes confirm", "go ahead"]):
+            return IntentResult(intent="confirmation", slots=slots, confidence=0.95)
         
-        # Check for cancellation intent
-        if self.CANCELLATION_PATTERN.search(transcript):
-            return IntentResult(
-                intent="cancellation",
-                slots=slots,
-                confidence=0.95
-            )
+        if any(word in transcript_lower for word in ["cancel", "stop", "nevermind"]):
+            return IntentResult(intent="cancellation", slots=slots, confidence=0.95)
         
-        # Check for quote intent
-        if self.QUOTE_PATTERN.search(transcript):
-            return IntentResult(
-                intent="quote",
-                slots=slots,
-                confidence=0.85
-            )
-
-        # Check for hold intent requests
-        if self.HOLD_PATTERN.search(transcript):
-            return IntentResult(
-                intent="hold",
-                slots=slots,
-                confidence=0.8,
-            )
+        if any(word in transcript_lower for word in ["hold", "reserve"]):
+            return IntentResult(intent="hold", slots=slots, confidence=0.8)
         
-        # Check for search intent and extract slots
-        if self.SEARCH_PATTERN.search(transcript):
-            # Try to extract specialization and area
-            slots = self._extract_search_slots(transcript)
-            return IntentResult(
-                intent="search",
-                slots=slots,
-                confidence=0.8 if slots else 0.6
-            )
+        if any(word in transcript_lower for word in ["how much", "cost", "price", "quote"]):
+            return IntentResult(intent="quote", slots=slots, confidence=0.85)
         
-        # Default to unknown intent with low confidence
-        return IntentResult(
-            intent="unknown",
-            slots=slots,
-            confidence=0.3
-        )
+        if any(word in transcript_lower for word in ["find", "need", "want", "looking for"]):
+            slots.update(self._extract_search_slots(transcript))
+            return IntentResult(intent="search", slots=slots, confidence=0.6)
+        
+        return IntentResult(intent="unknown", slots=slots, confidence=0.3)
     
     def _extract_search_slots(self, transcript: str) -> dict[str, Any]:
         """Extract specialization and area from search transcript.

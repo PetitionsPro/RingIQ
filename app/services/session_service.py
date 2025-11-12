@@ -82,7 +82,6 @@ class SessionService:
         Returns:
             Updated session state dictionary
             
-        Requirements: 7.5, 13.3
         """
         # Create a copy to avoid mutating the original
         updated_state = session_state.copy()

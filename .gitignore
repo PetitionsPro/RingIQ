@@ -146,5 +146,4 @@ dump.rdb
 # PostgreSQL
 *.sql.bak
 
-
 docs/
