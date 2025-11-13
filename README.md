@@ -1,6 +1,23 @@
 # Voice Booking MVP
 
-A FastAPI-based backend system for voice-driven booking of home-services contractors.
+A voice-driven booking system for home-services contractors.
+
+## Project Structure
+
+```
+.
+├── backend/           # Backend API and services (FastAPI)
+├── frontend/          # Frontend application (coming soon)
+├── docs/              # Documentation
+├── .git/              # Git repository
+├── .github/           # GitHub configuration
+├── .kiro/             # Kiro IDE configuration
+└── README.md          # This file
+```
+
+## Backend
+
+The backend is a FastAPI-based system with the following features:
 
 ## Features
 
@@ -20,7 +37,16 @@ A FastAPI-based backend system for voice-driven booking of home-services contrac
 
 **New to the project?** See [QUICKSTART.md](QUICKSTART.md) for a 5-minute setup guide.
 
-## Detailed Setup with Docker
+For detailed backend setup and development instructions, see [backend/README.md](backend/README.md).
+
+## Backend Setup with Docker
+
+Navigate to the backend directory:
+```bash
+cd backend
+```
+
+Then follow these steps:
 
 1. **Clone the repository and navigate to the project directory**
 
@@ -175,6 +201,11 @@ docker-compose up -d --build app
 ```
 
 ## Local Development (without Docker)
+
+Navigate to the backend directory first:
+```bash
+cd backend
+```
 
 1. **Create and activate virtual environment**
    ```bash
