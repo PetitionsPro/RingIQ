@@ -4,8 +4,15 @@ Handles loading, saving, and updating session state with slot merging.
 """
 
 import json
-from typing import Any
-from redis.asyncio import Redis
+from typing import Any, Optional, TYPE_CHECKING
+from redis.asyncio import Redis  # type: ignore[attr-defined]
+
+if TYPE_CHECKING:  # pragma: no cover - typing helper
+    from app.conversation.stages import (
+        ConversationStage,
+        ConversationSubStage,
+        StageTracking,
+    )
 
 
 class SessionService:
@@ -94,3 +101,43 @@ class SessionService:
         updated_state["slots"].update(slots)
         
         return updated_state
+
+    def update_stage(
+        self,
+        session_state: dict[str, Any],
+        stage: "ConversationStage",
+        *,
+        sub_stage: Optional["ConversationSubStage"] = None,
+    ) -> "StageTracking":
+        """Persist a new stage and reset its tracking metadata."""
+
+        from app.conversation import stages as stage_utils
+
+        return stage_utils.set_stage(session_state, stage, sub_stage=sub_stage)
+
+    def mark_stage_retry(
+        self,
+        session_state: dict[str, Any],
+        stage: "ConversationStage",
+        *,
+        intent: Optional[str] = None,
+    ) -> "StageTracking":
+        """Increment retry counters when remaining inside the same stage."""
+
+        from app.conversation import stages as stage_utils
+
+        return stage_utils.mark_stage_retry(session_state, stage, intent=intent)
+
+    def record_prompt(self, session_state: dict[str, Any], prompt: str) -> None:
+        """Remember the last prompt delivered to the user for diagnostics."""
+
+        from app.conversation import stages as stage_utils
+
+        stage_utils.set_last_prompt(session_state, prompt)
+
+    def last_prompt(self, session_state: dict[str, Any]) -> Optional[str]:
+        """Return the last prompt sent to the user if recorded."""
+
+        from app.conversation import stages as stage_utils
+
+        return stage_utils.get_last_prompt(session_state)

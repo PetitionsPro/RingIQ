@@ -17,10 +17,10 @@
       "expect_contains": [
         "couldn't find"
       ],
-      "expect_stage": "intent_identification"
+  "expect_stage": "discovery"
     }
   ],
-  "expect_final_stage": "intent_identification",
+  "expect_final_stage": "discovery",
   "expect_final_slots": {
     "specialization": "plumbing",
     "area": "Smallville"

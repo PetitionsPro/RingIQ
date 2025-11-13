@@ -8,6 +8,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import dateparser
 from dateparser.search import search_dates
@@ -154,33 +155,71 @@ Respond with ONLY valid JSON in this exact format:
             slots = result_data.get("slots", {})
             
             # Post-process schedule slots with dateparser
-            if "scheduled_phrase" in slots or any(
-                keyword in transcript.lower() 
-                for keyword in ["today", "tomorrow", "next", "am", "pm", "at", "on"]
+            # Only try to parse schedule if we don't already have a normalized time
+            # and the transcript contains clear schedule hints or LLM hinted at a phrase
+            if (
+                "scheduled_start_iso" not in slots
+                and ("scheduled_phrase" in slots or self._contains_schedule_hint(transcript))
             ):
-                schedule_slots = self._extract_schedule_slot(transcript)
+                schedule_slots = self._extract_schedule_slot(transcript, session_state)
                 slots.update(schedule_slots)
             
+            # Normalize area/location values (strip punctuation, extra spaces)
+            if "area" in slots and isinstance(slots["area"], str):
+                slots["area"] = self._normalize_area(str(slots["area"]))
+
             # Map specialization to specialization_id
             if "specialization" in slots:
+                # Known specializations and common variants mapped to canonical IDs
                 spec_map = {
+                    # trades
                     "plumbing": "plumbing",
+                    "plumber": "plumbing",
                     "electrical": "electrical",
+                    "electrician": "electrical",
                     "carpentry": "carpentry",
+                    "carpenter": "carpentry",
                     "painting": "painting",
+                    "painter": "painting",
+                    # remodeling categories
+                    "kitchen remodeling": "kitchen-remodeling",
+                    "kitchen remodel": "kitchen-remodeling",
+                    "kitchen": "kitchen-remodeling",
+                    "bathroom remodeling": "bathroom-remodeling",
+                    "bathroom": "bathroom-remodeling",
+                    "basement finishing": "basement-finishing",
+                    "basement": "basement-finishing",
+                    # exterior
+                    "exterior": "exterior-work",
+                    "exterior work": "exterior-work",
+                    "roofing": "roofing",
+                    "deck": "deck-building",
+                    "deck building": "deck-building",
+                    # interior
+                    "flooring": "flooring",
+                    "stone veneer": "stone-veneer",
                 }
-                spec = slots["specialization"].lower()
-                for key, value in spec_map.items():
-                    if key in spec:
-                        slots["specialization_id"] = value
-                        slots["specialization"] = value
-                        break
+                spec = str(slots["specialization"]).lower().strip()
+                # Try exact key first, then substring contains fallback
+                canonical = spec_map.get(spec)
+                if not canonical:
+                    for key, value in spec_map.items():
+                        if key in spec:
+                            canonical = value
+                            break
+                if canonical:
+                    slots["specialization_id"] = canonical
+                    # Keep the human term but also store normalized specialization for downstream
+                    slots["specialization"] = canonical
             
-            return IntentResult(
-                intent=intent,
-                slots=slots,
-                confidence=confidence
-            )
+            # Keyword-based override for critical intents to reduce LLM misclassification
+            lowered = transcript.lower()
+            if any(word in lowered for word in ["hold", "reserve"]):
+                intent = "hold"
+            elif any(word in lowered for word in ["confirm", "go ahead", "please confirm"]):
+                intent = "confirmation"
+
+            return IntentResult(intent=intent, slots=slots, confidence=confidence)
             
         except (json.JSONDecodeError, ValueError, KeyError) as e:
             print(f"Failed to parse LLM response: {e}")
@@ -203,28 +242,28 @@ Respond with ONLY valid JSON in this exact format:
             IntentResult with detected intent, slots, and confidence
         """
         transcript_lower = transcript.lower()
-        slots = self._extract_schedule_slot(transcript)
-        
+        slots = self._extract_schedule_slot(transcript, session_state)
+
         # Simple keyword matching as fallback
         if any(word in transcript_lower for word in ["confirm", "yes confirm", "go ahead"]):
             return IntentResult(intent="confirmation", slots=slots, confidence=0.95)
-        
+
         if any(word in transcript_lower for word in ["cancel", "stop", "nevermind"]):
             return IntentResult(intent="cancellation", slots=slots, confidence=0.95)
-        
+
         if any(word in transcript_lower for word in ["hold", "reserve"]):
             return IntentResult(intent="hold", slots=slots, confidence=0.8)
-        
+
         if any(word in transcript_lower for word in ["how much", "cost", "price", "quote"]):
             return IntentResult(intent="quote", slots=slots, confidence=0.85)
-        
+
         if any(word in transcript_lower for word in ["find", "need", "want", "looking for"]):
-            slots.update(self._extract_search_slots(transcript))
+            slots.update(self._extract_search_slots(transcript, session_state))
             return IntentResult(intent="search", slots=slots, confidence=0.6)
-        
+
         return IntentResult(intent="unknown", slots=slots, confidence=0.3)
     
-    def _extract_search_slots(self, transcript: str) -> dict[str, Any]:
+    def _extract_search_slots(self, transcript: str, session_state: dict[str, Any] | None = None) -> dict[str, Any]:
         """Extract specialization and area from search transcript.
         
         Args:
@@ -238,6 +277,7 @@ Respond with ONLY valid JSON in this exact format:
         
         # Common specializations
         specializations = {
+            # trades
             "plumber": "plumbing",
             "plumbing": "plumbing",
             "electrician": "electrical",
@@ -246,11 +286,28 @@ Respond with ONLY valid JSON in this exact format:
             "carpentry": "carpentry",
             "painter": "painting",
             "painting": "painting",
+            # remodeling and others
+            "kitchen remodeling": "kitchen-remodeling",
+            "kitchen remodel": "kitchen-remodeling",
+            "kitchen": "kitchen-remodeling",
+            "bathroom remodeling": "bathroom-remodeling",
+            "bathroom": "bathroom-remodeling",
+            "basement finishing": "basement-finishing",
+            "basement": "basement-finishing",
+            "exterior": "exterior-work",
+            "exterior work": "exterior-work",
+            "roofing": "roofing",
+            "deck": "deck-building",
+            "deck building": "deck-building",
+            "flooring": "flooring",
+            "stone veneer": "stone-veneer",
         }
         
         for keyword, spec_id in specializations.items():
             if keyword in transcript_lower:
+                # Store both a normalized specialization label and its id used by DB
                 slots["specialization"] = spec_id
+                slots["specialization_id"] = spec_id
                 break
         
         # Try to extract location/area
@@ -263,49 +320,161 @@ Respond with ONLY valid JSON in this exact format:
         if location_match:
             area = location_match.group(1).strip()
             if area:
-                slots["area"] = area
-        
-        slots.update(self._extract_schedule_slot(transcript))
+                slots["area"] = self._normalize_area(area)
 
+        # Schedule parsing happens at detection level with timezone awareness
         return slots
 
-    def _extract_schedule_slot(self, transcript: str) -> dict[str, Any]:
+    @staticmethod
+    def _normalize_area(area: str) -> str:
+        """Normalize user-provided area/location text.
+
+        - Strips leading/trailing whitespace
+        - Removes trailing punctuation like periods/commas/exclamation
+        - Collapses multiple inner spaces
+        """
+        # Trim whitespace
+        cleaned = area.strip()
+        # Remove trailing punctuation
+        cleaned = re.sub(r"[\s\.,!?:;]+$", "", cleaned)
+        # Collapse multiple spaces
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        return cleaned
+
+    @staticmethod
+    def _resolve_us_timezone(session_state: dict[str, Any] | None, transcript: str) -> str:
+        """Resolve a US timezone from area context or transcript; default to Eastern.
+
+        This covers common cities from our seed roster and typical demo flows.
+        """
+        default_tz = "America/New_York"
+        city_map = {
+            "austin": "America/Chicago",
+            "san antonio": "America/Chicago",
+            "boston": "America/New_York",
+            "new york": "America/New_York",
+            "miami": "America/New_York",
+            "chicago": "America/Chicago",
+            "denver": "America/Denver",
+            "phoenix": "America/Phoenix",
+            "seattle": "America/Los_Angeles",
+            "los angeles": "America/Los_Angeles",
+        }
+        area = None
+        if session_state:
+            area = (session_state.get("slots", {}) or {}).get("area")
+        if not area:
+            m = re.search(r"\b(?:in|near|around)\s+([a-zA-Z]+(?:\s+[a-zA-Z]+)*)", transcript, re.IGNORECASE)
+            if m:
+                area = m.group(1)
+        if area:
+            key = str(area).strip().lower()
+            if key in city_map:
+                return city_map[key]
+        return default_tz
+
+    def _extract_schedule_slot(self, transcript: str, session_state: dict[str, Any] | None = None) -> dict[str, Any]:
         """Attempt to normalize schedule information from transcript text."""
 
         if not self._contains_schedule_hint(transcript):
             return {}
 
-        parsed_dt = dateparser.parse(
+        # Collect all matches and prefer the most informative one (with explicit time)
+        tz_key = self._resolve_us_timezone(session_state, transcript)
+        matches = search_dates(
             transcript,
             settings={
                 "PREFER_DATES_FROM": "future",
                 "RETURN_AS_TIMEZONE_AWARE": True,
+                "TIMEZONE": tz_key,
             },
-        )
+        ) or []
 
-        matched_phrase = transcript.strip()
+        def _has_explicit_time(phrase: str) -> bool:
+            # Detect explicit clock times like 10am, 7:30 pm, 14:00
+            return bool(
+                re.search(r"\b\d{1,2}(:\d{2})?\s*(am|pm)\b", phrase, re.IGNORECASE)
+                or re.search(r"\b\d{1,2}:\d{2}\b", phrase)
+            )
 
-        if parsed_dt is None:
-            matches = search_dates(
+        best_phrase = None
+        best_dt = None
+        # Score matches: explicit time > part-of-day > others; tie-break by longer phrase
+        best_score = -1
+        for phrase, dt in matches:
+            score = 0
+            lowered = phrase.lower()
+            if _has_explicit_time(phrase):
+                score += 2
+            if any(k in lowered for k in ["morning", "afternoon", "evening", "tonight"]):
+                score += 1
+            # Prefer longer, more specific phrases
+            score += min(len(phrase) // 10, 2)
+            if score > best_score:
+                best_score = score
+                best_phrase = phrase
+                best_dt = dt
+
+        if best_dt is not None:
+            matched_phrase, parsed_dt = best_phrase, best_dt
+        else:
+            parsed_dt = dateparser.parse(
                 transcript,
                 settings={
                     "PREFER_DATES_FROM": "future",
                     "RETURN_AS_TIMEZONE_AWARE": True,
+                    "TIMEZONE": tz_key,
                 },
             )
-            if not matches:
+            if parsed_dt is None:
                 return {}
+            matched_phrase = transcript.strip()
 
-            matched_phrase, parsed_dt = matches[0]
-
-        if parsed_dt is None:
+        # Filter out low-signal matches like single words ('on') with no date/time semantics
+        phrase = matched_phrase.strip()
+        informative = (
+            bool(re.search(r"\d", phrase)) or
+            any(token in phrase.lower() for token in [
+                "today", "tomorrow", "tonight", "morning", "afternoon", "evening",
+                "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+                "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"
+            ])
+        )
+        if not informative:
             return {}
 
+        # If the transcript contains an explicit clock time (e.g., 10am, 7:30 pm, 14:00),
+        # force the time component to match that token to avoid inheriting current minutes.
+        explicit_time_match = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", transcript, re.IGNORECASE)
+        explicit_24h_match = re.search(r"\b(\d{1,2}):(\d{2})\b", transcript)
+
+        adjusted_dt = parsed_dt
+        if explicit_time_match:
+            hour = int(explicit_time_match.group(1))
+            minute = int(explicit_time_match.group(2) or 0)
+            meridiem = explicit_time_match.group(3).lower()
+            if meridiem == "pm" and hour != 12:
+                hour += 12
+            if meridiem == "am" and hour == 12:
+                hour = 0
+            adjusted_dt = parsed_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        elif explicit_24h_match:
+            hour = int(explicit_24h_match.group(1))
+            minute = int(explicit_24h_match.group(2))
+            adjusted_dt = parsed_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+        # Localize to resolved US timezone for conversational correctness
+        try:
+            tz = ZoneInfo(tz_key)
+            localized = adjusted_dt.astimezone(tz)
+        except Exception:
+            localized = adjusted_dt
+
         return {
-            "scheduled_phrase": matched_phrase.strip(),
-            "scheduled_start_iso": parsed_dt.isoformat(),
-            "scheduled_date": parsed_dt.strftime("%Y-%m-%d"),
-            "scheduled_time": parsed_dt.strftime("%H:%M"),
+            "scheduled_phrase": phrase,
+            "scheduled_start_iso": localized.isoformat(),
+            "scheduled_date": localized.strftime("%Y-%m-%d"),
+            "scheduled_time": localized.strftime("%H:%M"),
         }
 
     @staticmethod
@@ -317,20 +486,19 @@ Respond with ONLY valid JSON in this exact format:
             "today",
             "tomorrow",
             "next",
-            "am",
-            "pm",
             "morning",
             "afternoon",
             "evening",
             "tonight",
-            "this ",
+            " this ",
             " on ",
             " at ",
         )
         if any(keyword in lowered for keyword in keywords):
             return True
 
-        digit_time_pattern = re.compile(r"\b\d{1,2}(:\d{2})?\s*(am|pm)?\b", re.IGNORECASE)
+        # Times like 5pm, 7:30 am, 14:00, 9
+        digit_time_pattern = re.compile(r"\b\d{1,2}(:\d{2})?\s*(am|pm)\b|\b\d{1,2}:\d{2}\b", re.IGNORECASE)
         return bool(digit_time_pattern.search(transcript))
     
     def missing_slots_for_intent(
@@ -367,12 +535,18 @@ Respond with ONLY valid JSON in this exact format:
                 missing.append("quantity")
         
         elif intent == "hold":
+            # Hold stage removed; treat hold intents as confirmation flow
             if not slots.get("contractor_id"):
                 missing.append("contractor_id")
         
         elif intent == "confirmation":
-            if not slots.get("hold_token"):
-                missing.append("hold_token")
+            # For booking confirmation we require a contractor, specialization, and a start time
+            if not slots.get("contractor_id"):
+                missing.append("contractor_id")
+            if not (slots.get("specialization_id") or slots.get("specialization")):
+                missing.append("specialization_id")
+            if not slots.get("scheduled_start_iso"):
+                missing.append("scheduled_start_iso")
         
         return missing
     
@@ -401,6 +575,9 @@ Respond with ONLY valid JSON in this exact format:
             "specialization_id": "What service are you interested in?",
             "quantity": "How many hours do you need?",
             "hold_token": "I don't have an active hold. Would you like to search for contractors first?",
+            # Booking time questions (use natural phrasing, not field names)
+            "scheduled_start_iso": "What day and time should I schedule the work?",
+            "scheduled_phrase": "When would you like the work to start?",
         }
         
         # Return question for first missing slot

@@ -33,14 +33,14 @@
         "latest quote",
         "Sarah Lee"
       ],
-      "expect_stage": "quote_presented"
+  "expect_stage": "quote"
     },
     {
       "transcript": "can you hold that contractor",
       "expect_contains": [
         "placed a hold"
       ],
-      "expect_stage": "hold_placed"
+  "expect_stage": "hold"
     },
     {
       "transcript": "schedule it on January 5 2030 at 3pm",
@@ -48,17 +48,17 @@
         "January 05 at 03:00 PM",
         "Should I go ahead and confirm"
       ],
-      "expect_stage": "awaiting_booking_confirmation"
+  "expect_stage": "booking"
     },
     {
       "transcript": "confirm",
       "expect_contains": [
         "Your booking is confirmed"
       ],
-      "expect_stage": "booking_confirmed"
+  "expect_stage": "complete"
     }
   ],
-  "expect_final_stage": "booking_confirmed",
+  "expect_final_stage": "complete",
   "expect_final_slots": {
     "specialization": "electrical",
     "area": "Los Angeles",

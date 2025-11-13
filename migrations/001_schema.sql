@@ -43,18 +43,6 @@ CREATE TABLE "contractor_specialization" (
   PRIMARY KEY ("contractor_id", "specialization_id")
 );
 
--- Holds table
-CREATE TABLE "holds" (
-  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  "contractor_id" uuid,
-  "user_id" uuid,
-  "booking_payload" jsonb,
-  "hold_token" text UNIQUE,
-  "status" text DEFAULT 'HELD',
-  "expires_at" timestamptz,
-  "created_at" timestamptz NOT NULL DEFAULT (now())
-);
-
 -- Bookings table
 CREATE TABLE "bookings" (
   "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -66,8 +54,8 @@ CREATE TABLE "bookings" (
   "amount" numeric(12,2),
   "currency" text DEFAULT 'USD',
   "status" text DEFAULT 'PENDING',
-  "start_ts" timestamptz,
-  "end_ts" timestamptz,
+  "start_ts" timestamptz NOT NULL,
+  "end_ts" timestamptz NOT NULL,
   "created_at" timestamptz NOT NULL DEFAULT (now()),
   "updated_at" timestamptz NOT NULL DEFAULT (now())
 );
@@ -106,8 +94,6 @@ CREATE INDEX ON "contractor_specialization" ("specialization_id");
 ALTER TABLE "contractor_specialization" ADD FOREIGN KEY ("contractor_id") REFERENCES "contractor" ("id");
 ALTER TABLE "contractor_specialization" ADD FOREIGN KEY ("specialization_id") REFERENCES "specializations" ("id");
 
-ALTER TABLE "holds" ADD FOREIGN KEY ("contractor_id") REFERENCES "contractor" ("id");
-ALTER TABLE "holds" ADD FOREIGN KEY ("user_id") REFERENCES "users" ("id");
 
 ALTER TABLE "bookings" ADD FOREIGN KEY ("contractor_id") REFERENCES "contractor" ("id");
 ALTER TABLE "bookings" ADD FOREIGN KEY ("user_id") REFERENCES "users" ("id");
@@ -118,3 +104,6 @@ ALTER TABLE "sessions" ADD FOREIGN KEY ("user_id") REFERENCES "users" ("id");
 -- Exclusion constraint to prevent overlapping bookings for the same contractor
 ALTER TABLE "bookings" ADD CONSTRAINT no_overlapping_bookings 
   EXCLUDE USING GIST (contractor_id WITH =, tstzrange(start_ts, end_ts) WITH &&);
+
+-- Ensure valid booking time range (end must be after start)
+ALTER TABLE "bookings" ADD CONSTRAINT bookings_valid_range CHECK (end_ts > start_ts);

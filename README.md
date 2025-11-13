@@ -33,25 +33,25 @@ A FastAPI-based backend system for voice-driven booking of home-services contrac
 
 3. **Start all services with Docker Compose**
    ```bash
-   docker-compose up -d
+   docker compose up -d
    ```
    
    This will:
-   - Start PostgreSQL with automatic schema initialization from `migrations/001_schema.sql`
+   - Start PostgreSQL with automatic schema initialization and seed from `migrations/001_schema.sql` and `migrations/002_seed_data.sql`
    - Start Redis with health checks
    - Build and start the FastAPI application
    - Wait for database and Redis to be healthy before starting the app
 
 4. **Verify services are running**
    ```bash
-   docker-compose ps
+   docker compose ps
    ```
    
    All services should show status "Up (healthy)"
 
 5. **Check application logs**
    ```bash
-   docker-compose logs -f app
+   docker compose logs -f app
    ```
 
 6. **Access the API**
@@ -69,6 +69,82 @@ A FastAPI-based backend system for voice-driven booking of home-services contrac
        "user_id": "user-123"
      }'
    ```
+
+## Database reset and seed
+
+If you need to reset the database to a clean state and seed minimal data (users, contractors, specializations, and rates), use the provided script. It will:
+
+- Drop and recreate all tables and constraints (safe to run repeatedly)
+- Seed default users, contractors, specializations, and contractor-specializations
+
+With Docker (recommended):
+
+```bash
+docker compose run --rm app python scripts/reset_and_seed_db.py
+```
+
+Locally (without Docker, ensure PostgreSQL is running and DB_URL is set):
+
+```bash
+export DB_URL=postgresql://voiceai:voiceai@localhost:5432/voiceai
+python scripts/reset_and_seed_db.py
+```
+
+When should you run it?
+
+- Fresh setup with empty volumes: you do not need to run it. Postgres automatically applies `migrations/001_schema.sql` and `migrations/002_seed_data.sql` on first boot because the `migrations/` folder is mounted into the Postgres init directory.
+- Resetting or demo prep: run it any time after Postgres is healthy to wipe existing data and reseed a known baseline.
+- Full clean reset: run `docker compose down -v` to remove volumes (wipes data), then `docker compose up -d` and optionally run the script again if you want to guarantee a consistent baseline.
+
+Order of operations (safe defaults):
+
+```bash
+# Start infra
+docker compose up -d postgres redis
+
+# Wait until healthy
+docker compose ps
+
+# Run seed as a one-off (optional if this is the first boot of a fresh volume)
+docker compose run --rm app python scripts/reset_and_seed_db.py
+
+# Start the app (if not already running)
+docker compose up -d app
+```
+
+Should this run inside Dockerfile or always on app start?
+
+- Recommended: Do not bake seeding into the Dockerfile or the app’s startup. Seeding is environment/state specific and should be an explicit, one-off operation.
+- Optional: You can add a transient Compose service to run the seed script when you need it.
+
+Example optional Compose service (add to `docker-compose.yml`):
+
+```yaml
+   db-seed:
+      build:
+         context: .
+         dockerfile: Dockerfile
+      depends_on:
+         postgres:
+            condition: service_healthy
+      environment:
+         DB_URL: postgresql://voiceai:voiceai@postgres:5432/voiceai
+      command: python scripts/reset_and_seed_db.py
+      restart: "no"
+      profiles: ["seed"]
+```
+
+Run it on demand with:
+
+```bash
+docker compose --profile seed up db-seed --build --abort-on-container-exit
+```
+
+After seeding, you can run a quick smoke scenario to validate end-to-end booking:
+
+```bash
+docker compose run --rm app python scripts/smoke_kitchen_boston.py
+```
 
 ## Managing Services
 
@@ -141,10 +217,16 @@ docker-compose up -d --build app
 5. **Run database migrations**
    ```bash
    # Windows (using docker-compose exec)
-   docker-compose exec postgres psql -U voiceai -d voiceai -f /docker-entrypoint-initdb.d/001_schema.sql
+   docker compose exec postgres psql -U voiceai -d voiceai -f /docker-entrypoint-initdb.d/001_schema.sql
    
    # Or with psql installed locally
    psql postgresql://voiceai:voiceai@localhost:5432/voiceai -f migrations/001_schema.sql
+   ```
+
+   Alternatively, use the Python reset-and-seed script after Postgres is up (creates schema and seeds data in one step):
+   ```bash
+   export DB_URL=postgresql://voiceai:voiceai@localhost:5432/voiceai
+   python scripts/reset_and_seed_db.py
    ```
 
 6. **Run the application**
@@ -243,8 +325,9 @@ If tables are missing:
 
 2. **Manually run migrations**
    ```bash
-   docker-compose exec postgres psql -U voiceai -d voiceai -f /docker-entrypoint-initdb.d/001_schema.sql
-   docker-compose exec postgres psql -U voiceai -d voiceai -f /docker-entrypoint-initdb.d/002_seed_data.sql
+   docker compose exec postgres psql -U voiceai -d voiceai -f /docker-entrypoint-initdb.d/001_schema.sql
+   docker compose exec postgres psql -U voiceai -d voiceai -f /docker-entrypoint-initdb.d/002_seed_data.sql
+   # Or run: docker compose run --rm app python scripts/reset_and_seed_db.py
    ```
 
 ### Session Lock Timeout

@@ -51,6 +51,8 @@ services:
     volumes:
       - ./app:/app/app
       - ./migrations:/app/migrations
+      - ./scripts:/app/scripts
+      - ./tests:/app/tests
     depends_on:
       postgres:
         condition: service_healthy

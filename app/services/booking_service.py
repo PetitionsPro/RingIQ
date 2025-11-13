@@ -1,43 +1,64 @@
 """Booking service for booking confirmation and chat orchestration.
 
-Handles idempotent booking transactions, booking queries, and main chat
-message orchestration with session locking.
+Handles idempotent booking transactions, booking queries, and hybrid chat
+orchestration that blends LLM interpretation with deterministic workflows.
 """
 
-import uuid
-from datetime import datetime, timedelta
-from typing import Any
-from redis.asyncio import Redis
-import asyncpg
+from __future__ import annotations
 
-from app.repositories.booking_repository import BookingRepository
-from app.repositories.hold_repository import HoldRepository
-from app.repositories.contractor_repository import ContractorRepository
-from app.repositories.idempotency_repository import IdempotencyRepository
-from app.repositories.audit_repository import AuditRepository
-from app.redis_helpers import acquire_lock, release_lock
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Optional
+
+import asyncpg  # type: ignore[import-untyped]
+from redis.asyncio import Redis  # type: ignore[attr-defined]
+from zoneinfo import ZoneInfo
+
+from app.agents.orchestrator import HybridOrchestrator, OrchestratorDecision
 from app.config import settings
-from app.services.session_service import SessionService
-from app.services.intent_service import IntentService, IntentResult
-from app.services.contractor_service import ContractorService
-from app.services.hold_service import HoldService
-from app.workflows.booking_workflow import BookingWorkflow
 from app.conversation.stages import (
     ConversationStage,
+    ConversationSubStage,
     get_stage,
-    set_stage,
+    get_sub_stage,
+    set_sub_stage,
     stage_changed,
+)
+from app.redis_helpers import acquire_lock, release_lock
+from app.repositories.audit_repository import AuditRepository
+from app.repositories.booking_repository import BookingRepository
+from app.repositories.contractor_repository import ContractorRepository
+from app.repositories.hold_repository import HoldRepository
+from app.repositories.idempotency_repository import IdempotencyRepository
+from app.services.contractor_service import ContractorService
+from app.services.hold_service import HoldService
+from app.services.intent_service import IntentService
+from app.services.session_service import SessionService
+from app.workflows.booking_workflow import BookingWorkflow
+from app.workflows.validators import (
+    validate_booking_inputs,
+    validate_hold_inputs,
+    validate_quote_inputs,
 )
 
 
 class SessionLockedException(Exception):
-    """Exception raised when session lock cannot be acquired."""
-    pass
+    """Raised when the service cannot acquire a session lock."""
+
+
+@dataclass(slots=True)
+class ConversationOutcome:
+    """Result of executing a workflow action or conversational fallback."""
+
+    reply_text: str
+    next_stage: ConversationStage
+    sub_stage: Optional[ConversationSubStage]
 
 
 class BookingService:
     """Service for booking-related business logic and orchestration."""
-    
+
     def __init__(
         self,
         booking_repo: BookingRepository,
@@ -50,21 +71,7 @@ class BookingService:
         intent_service: IntentService,
         contractor_service: ContractorService,
         hold_service: HoldService,
-    ):
-        """Initialize service with dependencies.
-        
-        Args:
-            booking_repo: Repository for booking database operations
-            hold_repo: Repository for hold database operations
-            contractor_repo: Repository for contractor database operations
-            idempotency_repo: Repository for idempotency operations
-            audit_repo: Repository for audit logging
-            redis: Redis client for distributed locking
-            session_service: Service for session persistence
-            intent_service: Intent detection service
-            contractor_service: Contractor domain service for workflows
-            hold_service: Hold domain service for workflows
-        """
+    ) -> None:
         self.booking_repo = booking_repo
         self.hold_repo = hold_repo
         self.contractor_repo = contractor_repo
@@ -80,7 +87,8 @@ class BookingService:
             hold_service=hold_service,
             confirm_booking_callback=self.confirm_booking,
         )
-    
+        self.orchestrator = HybridOrchestrator(intent_service=intent_service)
+
     async def confirm_booking(
         self,
         idem_key: str,
@@ -91,72 +99,39 @@ class BookingService:
         end_ts: datetime,
         payload: dict[str, Any],
         trace_id: str,
-        session_id: str
+        session_id: str,
     ) -> dict[str, Any]:
-        """Idempotent booking confirmation with transaction.
-        
-        Checks idempotency cache, then executes transaction to:
-        - Get hourly rate
-        - Insert booking record
-        - Update hold status to CONFIRMED
-        - Store idempotency record
-        
-        Catches exclusion constraint violations and returns conflict error.
-        
-        Args:
-            idem_key: Unique idempotency key
-            user_id: User UUID
-            contractor_id: Contractor UUID
-            specialization_id: Specialization ID
-            start_ts: Booking start timestamp
-            end_ts: Booking end timestamp
-            payload: Additional booking data
-            trace_id: Unique trace identifier for request
-            session_id: Session identifier
-            
-        Returns:
-            Dictionary with 'ok', 'booking_id', 'booking_ref', 'error'
-            
-        """
-        # Check idempotency cache
+        """Idempotent booking confirmation with transactional guarantees."""
+
         cached = await self.idempotency_repo.get_cached_response(idem_key)
         if cached:
-            # Write audit log for idempotency hit
             await self.audit_repo.create_audit_log(
                 trace_id=trace_id,
                 session_id=session_id,
                 event_type="booking_idempotency_hit",
                 payload={
                     "idem_key": idem_key,
-                    "cached_response": cached["response"]
-                }
+                    "cached_response": cached["response"],
+                },
             )
-            
             return cached["response"]
-        
+
         try:
-            # Begin transaction
             async with self.booking_repo.db.transaction():
-                # Get hourly rate
                 hourly_rate = await self.contractor_repo.get_hourly_rate(
                     contractor_id=contractor_id,
-                    specialization_id=specialization_id
+                    specialization_id=specialization_id,
                 )
-                
                 if hourly_rate is None:
                     raise ValueError(
                         f"No rate found for contractor {contractor_id} "
                         f"and specialization {specialization_id}"
                     )
-                
-                # Calculate amount (assuming hours between start and end)
+
                 duration_hours = (end_ts - start_ts).total_seconds() / 3600
                 amount = hourly_rate * duration_hours
-                
-                # Generate booking reference
                 booking_ref = f"BK-{uuid.uuid4().hex[:8].upper()}"
-                
-                # Insert booking record
+
                 booking_data = {
                     "booking_ref": booking_ref,
                     "contractor_id": contractor_id,
@@ -167,34 +142,19 @@ class BookingService:
                     "currency": "USD",
                     "status": "CONFIRMED",
                     "start_ts": start_ts,
-                    "end_ts": end_ts
+                    "end_ts": end_ts,
                 }
-                
                 booking = await self.booking_repo.create_booking(booking_data)
-                
-                # Update hold status if hold_token in payload
-                hold_token = payload.get("hold_token")
-                if hold_token:
-                    await self.hold_repo.update_status(
-                        hold_token=hold_token,
-                        status="CONFIRMED"
-                    )
-                
-                # Prepare response
+
+                # HOLD flow deprecated: no DB hold status updates
+
                 response = {
                     "ok": True,
                     "booking_id": str(booking["id"]),
                     "booking_ref": booking_ref,
-                    "error": None
+                    "error": None,
                 }
-                
-                # Store idempotency record
-                await self.idempotency_repo.store_response(
-                    idem_key=idem_key,
-                    response=response
-                )
-                
-                # Write audit log for successful booking
+                await self.idempotency_repo.store_response(idem_key=idem_key, response=response)
                 await self.audit_repo.create_audit_log(
                     trace_id=trace_id,
                     session_id=session_id,
@@ -204,28 +164,19 @@ class BookingService:
                         "booking_ref": booking_ref,
                         "contractor_id": contractor_id,
                         "user_id": user_id,
-                        "amount": amount
-                    }
+                        "amount": amount,
+                    },
                 )
-                
                 return response
-        
-        except asyncpg.exceptions.ExclusionViolationError as e:
-            # Exclusion constraint violation - overlapping booking
+
+        except asyncpg.exceptions.ExclusionViolationError as exc:
             response = {
                 "ok": False,
                 "booking_id": None,
                 "booking_ref": None,
-                "error": "booking_conflict"
+                "error": "booking_conflict",
             }
-            
-            # Store idempotency record for conflict
-            await self.idempotency_repo.store_response(
-                idem_key=idem_key,
-                response=response
-            )
-            
-            # Write audit log for conflict
+            await self.idempotency_repo.store_response(idem_key=idem_key, response=response)
             await self.audit_repo.create_audit_log(
                 trace_id=trace_id,
                 session_id=session_id,
@@ -234,141 +185,144 @@ class BookingService:
                     "contractor_id": contractor_id,
                     "start_ts": start_ts.isoformat(),
                     "end_ts": end_ts.isoformat(),
-                    "error": str(e)
-                }
+                    "error": str(exc),
+                },
             )
-            
             return response
-        
-        except Exception as e:
-            # Write audit log for error
+
+        except Exception as exc:  # pragma: no cover - defensive logging
             await self.audit_repo.create_audit_log(
                 trace_id=trace_id,
                 session_id=session_id,
                 event_type="error",
                 payload={
-                    "error_type": type(e).__name__,
-                    "message": str(e),
-                    "operation": "booking_confirm"
-                }
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                    "operation": "booking_confirm",
+                },
             )
-            
             raise
-    
+
     async def query_booking_status(
         self,
-        booking_ref: str | None,
-        user_id: str | None
+        booking_ref: Optional[str],
+        user_id: Optional[str],
     ) -> dict[str, Any]:
-        """Query booking status.
-        
-        Args:
-            booking_ref: Optional booking reference to query specific booking
-            user_id: Optional user ID to query all user bookings
-            
-        Returns:
-            Dictionary with 'bookings' list
-            
-        """
-        bookings = []
-        
+        """Return booking records filtered by booking reference or user."""
+
+        bookings: list[dict[str, Any]] = []
         if booking_ref:
             booking = await self.booking_repo.find_by_ref(booking_ref)
             if booking:
                 bookings.append(booking)
         elif user_id:
             bookings = await self.booking_repo.find_by_user(user_id)
-        
-        return {
-            "bookings": bookings
-        }
-    
+
+        return {"bookings": bookings}
+
     async def handle_chat_message(
         self,
         session_id: str,
         transcript: str,
-        user_id: str | None,
+        user_id: Optional[str],
         trace_id: str,
     ) -> dict[str, Any]:
-        """Main orchestration for deterministic workflow conversation.
-        
-        Enforces the staged workflow by evaluating intents, updating slots,
-        running workflow steps, and persisting session state while holding the
-        session lock.
-        """
+        """Primary orchestration entry point for chat turns."""
+
         lock_key = f"lock:session:{session_id}"
         lock_owner = str(uuid.uuid4())
         lock_ttl_ms = settings.LOCK_TTL_MS
-        
-        # Acquire session lock
+
         lock_acquired = await acquire_lock(
             redis=self.redis,
             lock_key=lock_key,
             owner=lock_owner,
-            ttl_ms=lock_ttl_ms
+            ttl_ms=lock_ttl_ms,
         )
-        
         if not lock_acquired:
-            # Write audit log for lock failure
             await self.audit_repo.create_audit_log(
                 trace_id=trace_id,
                 session_id=session_id,
                 event_type="session_lock_failed",
-                payload={
-                    "transcript": transcript
-                }
+                payload={"transcript": transcript},
             )
-            
             raise SessionLockedException("Session is busy")
-        
+
         try:
-            # Write audit log for lock acquired
             await self.audit_repo.create_audit_log(
                 trace_id=trace_id,
                 session_id=session_id,
                 event_type="lock_acquired",
-                payload={
-                    "lock_key": lock_key
-                }
+                payload={"lock_key": lock_key},
             )
 
             session_state = await self.session_service.load_session_state(session_id) or {}
             previous_stage = get_stage(session_state)
+            previous_sub_stage = get_sub_stage(session_state)
 
-            intent_result = await self.intent_service.detect_intent_and_slots(
+            decision = await self.orchestrator.decide(
                 transcript=transcript,
                 session_state=session_state,
-            )
-
-            session_state = self.session_service.apply_slot_updates(
-                session_state,
-                intent_result.slots,
-            )
-            session_state.setdefault("slots", {})
-            session_state["last_intent"] = intent_result.intent
-            session_state["last_confidence"] = intent_result.confidence
-
-            reply_text, next_stage = await self._advance_conversation(
                 stage=previous_stage,
-                intent_result=intent_result,
+            )
+
+            session_state = self.session_service.apply_slot_updates(session_state, decision.slots)
+            session_state.setdefault("slots", {})
+            session_state["last_intent"] = decision.intent_result.intent
+            session_state["last_confidence"] = decision.intent_result.confidence
+
+            outcome = await self._execute_decision(
+                decision=decision,
+                stage=previous_stage,
+                sub_stage=previous_sub_stage,
                 session_state=session_state,
                 session_id=session_id,
                 user_id=user_id,
                 trace_id=trace_id,
             )
 
-            if not reply_text:
-                reply_text = "I'm still figuring that out. Could you clarify what you need?"
+            reply_text = outcome.reply_text or "I'm still working on that. Could you clarify what you need?"
+            next_stage = outcome.next_stage or previous_stage
+            next_sub_stage = outcome.sub_stage or previous_sub_stage
 
-            if next_stage is None:
-                next_stage = previous_stage
+            stage_transition_logged = False
+            if next_stage != previous_stage:
+                self.session_service.update_stage(session_state, next_stage, sub_stage=next_sub_stage)
+                stage_transition_logged = True
+            else:
+                if next_sub_stage != previous_sub_stage:
+                    set_sub_stage(session_state, next_sub_stage)
+                tracking = self.session_service.mark_stage_retry(
+                    session_state,
+                    next_stage,
+                    intent=decision.intent_result.intent,
+                )
+                if tracking.stuck:
+                    disambiguation = self._handle_stuck(
+                        session_state=session_state,
+                        previous_stage=previous_stage,
+                        intent=decision.intent_result.intent,
+                    )
+                    reply_text = disambiguation.reply_text
+                    next_stage = disambiguation.next_stage
+                    next_sub_stage = disambiguation.sub_stage
+                    self.session_service.update_stage(session_state, next_stage, sub_stage=next_sub_stage)
+                    stage_transition_logged = previous_stage != next_stage
+                    await self.audit_repo.create_audit_log(
+                        trace_id=trace_id,
+                        session_id=session_id,
+                        event_type="stage_stuck_reset",
+                        payload={
+                            "intent": decision.intent_result.intent,
+                            "from_stage": previous_stage.value,
+                            "retries": tracking.retries,
+                        },
+                    )
 
-            transitioned = stage_changed(previous_stage, next_stage)
-            set_stage(session_state, next_stage)
-
+            self.session_service.record_prompt(session_state, reply_text)
             await self.session_service.save_session_state(session_id, session_state)
 
-            if transitioned:
+            if stage_transition_logged or stage_changed(previous_stage, next_stage):
                 await self.audit_repo.create_audit_log(
                     trace_id=trace_id,
                     session_id=session_id,
@@ -376,7 +330,7 @@ class BookingService:
                     payload={
                         "from": previous_stage.value,
                         "to": next_stage.value,
-                        "intent": intent_result.intent,
+                        "intent": decision.intent_result.intent,
                     },
                 )
 
@@ -388,422 +342,439 @@ class BookingService:
                     "transcript": transcript,
                     "reply_text": reply_text,
                     "stage": next_stage.value,
-                    "intent": intent_result.intent,
+                    "sub_stage": next_sub_stage.value if next_sub_stage else None,
+                    "intent": decision.intent_result.intent,
+                    "action": decision.action,
+                    "knowledge_snippets": decision.knowledge_snippets,
                 },
             )
 
             return {"reply_text": reply_text}
-        
+
         finally:
-            # Release lock in finally block to ensure cleanup
             lock_released = await release_lock(
                 redis=self.redis,
                 lock_key=lock_key,
-                owner=lock_owner
+                owner=lock_owner,
             )
-            
-            # Write audit log for lock released
             await self.audit_repo.create_audit_log(
                 trace_id=trace_id,
                 session_id=session_id,
                 event_type="lock_released",
-                payload={
-                    "lock_key": lock_key,
-                    "released": lock_released
-                }
+                payload={"lock_key": lock_key, "released": lock_released},
             )
 
-    async def _advance_conversation(
+    async def _execute_decision(
         self,
         *,
+        decision: OrchestratorDecision,
         stage: ConversationStage,
-        intent_result: IntentResult,
+        sub_stage: Optional[ConversationSubStage],
         session_state: dict[str, Any],
         session_id: str,
-        user_id: str | None,
+        user_id: Optional[str],
         trace_id: str,
-    ) -> tuple[str, ConversationStage]:
-        """Route conversation handling based on current stage and intent."""
+    ) -> ConversationOutcome:
+        if decision.action is None:
+            reply = decision.reply_text or self._greeting_prefix(session_state)
+            return ConversationOutcome(reply, stage, sub_stage)
 
-        if intent_result.intent == "cancellation":
+        if decision.action == "reset":
             message = self._reset_session_state(session_state)
-            return message, ConversationStage.INTENT_IDENTIFICATION
+            return ConversationOutcome(message, ConversationStage.DISCOVERY, ConversationSubStage.COLLECTING_SLOTS)
 
-        if stage == ConversationStage.GREETING:
-            greeting = "Hi there! I'm your VoiceAI scheduling assistant."
-            if intent_result.intent in {"search", "quote"} and intent_result.slots:
-                details_message, next_stage = await self._handle_discovery_stage(
-                    stage=ConversationStage.INTENT_IDENTIFICATION,
-                    intent_result=intent_result,
-                    session_state=session_state,
-                    session_id=session_id,
-                    user_id=user_id,
-                    trace_id=trace_id,
-                )
-                if details_message:
-                    return f"{greeting} {details_message}", next_stage
-            return (
-                f"{greeting} Tell me the service you need and the area so I can search.",
-                ConversationStage.INTENT_IDENTIFICATION,
-            )
+        if decision.action == "status":
+            reply = await self._handle_status(decision, session_state, user_id)
+            return ConversationOutcome(reply, stage, sub_stage)
 
-        if stage in (
-            ConversationStage.INTENT_IDENTIFICATION,
-            ConversationStage.SLOT_FILLING,
-            ConversationStage.READY_TO_QUOTE,
-        ):
-            return await self._handle_discovery_stage(
+        if decision.action == "collect_slots":
+            target = decision.target_intent or decision.intent_result.intent
+            missing = self.intent_service.missing_slots_for_intent(target, session_state)
+            question = self.intent_service.generate_clarifying_question(missing)
+            if not question:
+                question = "Could you share a few more details so I can keep going?"
+            # We're asking for more info; clear any previous suggestion
+            self._set_suggested_action(session_state, None)
+            return ConversationOutcome(question, ConversationStage.DISCOVERY, ConversationSubStage.COLLECTING_SLOTS)
+
+        if decision.action == "quote":
+            return await self._handle_quote(
+                decision=decision,
+                session_state=session_state,
                 stage=stage,
-                intent_result=intent_result,
+                session_id=session_id,
+                user_id=user_id,
+                trace_id=trace_id,
+            )
+
+        if decision.action == "hold":
+            return await self._handle_hold(
+                decision=decision,
                 session_state=session_state,
                 session_id=session_id,
                 user_id=user_id,
                 trace_id=trace_id,
             )
 
-        if stage in (
-            ConversationStage.QUOTE_PRESENTED,
-            ConversationStage.AWAITING_HOLD_DECISION,
-        ):
-            return await self._handle_post_quote_stage(
-                intent_result=intent_result,
+        if decision.action == "confirm":
+            return await self._handle_confirm(
+                decision=decision,
                 session_state=session_state,
                 session_id=session_id,
                 user_id=user_id,
                 trace_id=trace_id,
             )
 
-        if stage in (
-            ConversationStage.HOLD_PLACED,
-            ConversationStage.AWAITING_BOOKING_CONFIRMATION,
-        ):
-            return await self._handle_confirmation_stage(
-                intent_result=intent_result,
-                session_state=session_state,
-                session_id=session_id,
-                user_id=user_id,
-                trace_id=trace_id,
-            )
+        reply = decision.reply_text or "Let's circle back to the service and area you need so I can help."
+        return ConversationOutcome(reply, ConversationStage.DISCOVERY, ConversationSubStage.COLLECTING_SLOTS)
 
-        if stage in (
-            ConversationStage.BOOKING_CONFIRMED,
-            ConversationStage.COMPLETED,
-        ):
-            return self._handle_completed_stage(session_state)
-
-        # Fallback for undefined stages
-        return (
-            "I'm ready to help schedule a contractor. Let me know the service and area.",
-            ConversationStage.INTENT_IDENTIFICATION,
-        )
-
-    async def _handle_discovery_stage(
+    async def _handle_quote(
         self,
         *,
-        stage: ConversationStage,
-        intent_result: IntentResult,
+        decision: OrchestratorDecision,
         session_state: dict[str, Any],
+        stage: ConversationStage,
         session_id: str,
-        user_id: str | None,
+        user_id: Optional[str],
         trace_id: str,
-    ) -> tuple[str, ConversationStage]:
-        intent = intent_result.intent
-        if intent not in {"search", "quote"}:
-            if intent == "unknown":
-                return (
-                    "I can look up contractors once I know the service type and area.",
-                    ConversationStage.INTENT_IDENTIFICATION,
-                )
-            if intent == "hold":
-                return (
-                    "Let's review a quote together first. Tell me the service and area you need.",
-                    ConversationStage.INTENT_IDENTIFICATION,
-                )
-            if intent == "confirmation":
-                return (
-                    "We still need a quote and hold before I can confirm anything. What service should I search?",
-                    ConversationStage.INTENT_IDENTIFICATION,
-                )
-            return (
-                "Sure. What service do you need and where should I search?",
-                ConversationStage.INTENT_IDENTIFICATION,
-            )
+    ) -> ConversationOutcome:
+        quote_inputs, missing = validate_quote_inputs(session_state)
+        if missing:
+            question = self.intent_service.generate_clarifying_question(missing)
+            prompt = question or "I need the service type and area before I can grab a quote."
+            return ConversationOutcome(prompt, ConversationStage.DISCOVERY, ConversationSubStage.COLLECTING_SLOTS)
 
-        missing_slots = self.intent_service.missing_slots_for_intent(
-            "search",
-            session_state,
-        )
-        if missing_slots:
-            question = self.intent_service.generate_clarifying_question(missing_slots)
-            return question, ConversationStage.SLOT_FILLING
-
-        slots = session_state.get("slots", {})
-        specialization_id = slots.get("specialization_id") or slots.get("specialization")
-        area = slots.get("area")
-        if not specialization_id or not area:
-            return (
-                "I need both the service type and the area to keep going.",
-                ConversationStage.SLOT_FILLING,
-            )
-
-        # Normalize specialization id key for downstream services
-        slots["specialization_id"] = specialization_id
-
-        quantity = slots.get("quantity") or slots.get("duration_hours") or 2
-        try:
-            quantity_value = float(quantity)
-        except (TypeError, ValueError):
-            quantity_value = 2.0
-
-        unit = slots.get("unit") or "hour"
-        contractor_id = slots.get("contractor_id")
-
-        quote_result = await self.booking_workflow.generate_quote(
-            specialization_id=specialization_id,
-            area=area,
-            quantity=quantity_value,
-            unit=unit,
-            contractor_id=contractor_id,
+        result = await self.booking_workflow.generate_quote(
+            specialization_id=quote_inputs["specialization_id"],
+            area=quote_inputs["area"],
+            quantity=quote_inputs["quantity"],
+            unit=quote_inputs["unit"],
+            contractor_id=quote_inputs.get("contractor_id"),
             session_id=session_id,
             trace_id=trace_id,
         )
 
-        session_state.setdefault("providers", quote_result.providers)
-        session_state["providers"] = quote_result.providers
-        if quote_result.contractor_id:
-            slots["contractor_id"] = quote_result.contractor_id
-        if quote_result.quote:
+        slots = session_state.setdefault("slots", {})
+        session_state.setdefault("providers", result.providers)
+        session_state["providers"] = result.providers
+        if result.contractor_id:
+            slots["contractor_id"] = result.contractor_id
+        if result.quote:
             session_state.setdefault("quotes", {})
-            session_state["quotes"]["latest"] = quote_result.quote
+            session_state["quotes"]["latest"] = result.quote
 
-        if not quote_result.providers:
-            return (
-                "I couldn't find anyone just yet. Try a different area or service?",
-                ConversationStage.INTENT_IDENTIFICATION,
+        if not result.providers:
+            message = (
+                "I couldn't find anyone available right now. "
+                "Want to try a different area or service?"
             )
+            self._set_suggested_action(session_state, None)
+            return ConversationOutcome(message, ConversationStage.DISCOVERY, ConversationSubStage.COLLECTING_SLOTS)
 
-        return quote_result.message, ConversationStage.QUOTE_PRESENTED
+        # Avoid adding greeting on quote responses; keep the reply concise
+        reply = decision.reply_text or result.message
+        # After presenting a quote, the next logical action is to proceed to booking confirmation
+        self._set_suggested_action(session_state, "confirm")
+        return ConversationOutcome(reply, ConversationStage.QUOTE, ConversationSubStage.QUOTE_PRESENTED)
 
-    async def _handle_post_quote_stage(
+    async def _handle_hold(
         self,
         *,
-        intent_result: IntentResult,
+        decision: OrchestratorDecision,
         session_state: dict[str, Any],
         session_id: str,
-        user_id: str | None,
+        user_id: Optional[str],
         trace_id: str,
-    ) -> tuple[str, ConversationStage]:
-        intent = intent_result.intent
-        slots = session_state.get("slots", {})
+    ) -> ConversationOutcome:
+        hold_inputs, missing = validate_hold_inputs(session_state)
+        if missing:
+            question = self.intent_service.generate_clarifying_question(missing)
+            prompt = question or "Which contractor should I hold for you?"
+            # Continue to expect a hold after we collect missing info
+            self._set_suggested_action(session_state, "hold")
+            return ConversationOutcome(prompt, ConversationStage.HOLD, ConversationSubStage.HOLD_PENDING)
 
-        if intent in {"search", "quote"}:
-            return await self._handle_discovery_stage(
-                stage=ConversationStage.INTENT_IDENTIFICATION,
-                intent_result=intent_result,
-                session_state=session_state,
-                session_id=session_id,
-                user_id=user_id,
-                trace_id=trace_id,
-            )
+        slots = session_state.setdefault("slots", {})
+        payload = {
+            "slots": slots,
+            "quote": session_state.get("quotes", {}).get("latest"),
+        }
 
-        if intent == "hold":
-            missing_slots = self.intent_service.missing_slots_for_intent(
-                "hold",
-                session_state,
-            )
-            if missing_slots:
-                question = self.intent_service.generate_clarifying_question(missing_slots)
-                return question, ConversationStage.AWAITING_HOLD_DECISION
-
-            selected_contractor = slots.get("contractor_id")
-            if not selected_contractor:
-                providers = session_state.get("providers") or []
-                if providers:
-                    provider_ids = [p.get("contractor_id") for p in providers if p.get("contractor_id")]
-                    provider_prompt = ", ".join([pid for pid in provider_ids if pid])
-                    message = (
-                        "Which contractor should I hold? "
-                        f"Choose from: {provider_prompt}."
-                    )
-                else:
-                    message = "Let me know which contractor you'd like me to hold."
-                return message, ConversationStage.AWAITING_HOLD_DECISION
-
-            payload = {
-                "slots": slots,
-                "quote": session_state.get("quotes", {}).get("latest"),
-            }
-
-            hold_result = await self.booking_workflow.create_hold(
-                contractor_id=selected_contractor,
-                user_id=user_id or "anonymous_user",
-                ttl_secs=settings.HOLD_TTL_SECS,
-                payload=payload,
-                session_id=session_id,
-                trace_id=trace_id,
-            )
-
-            if hold_result.ok and hold_result.hold_token:
-                slots["hold_token"] = hold_result.hold_token
-                slots["hold_expires_at"] = hold_result.expires_at
-                return hold_result.message, ConversationStage.HOLD_PLACED
-
-            return hold_result.message, ConversationStage.AWAITING_HOLD_DECISION
-
-        if intent == "confirmation":
-            return (
-                "I'll need to place a hold first. Would you like me to reserve one of the contractors?",
-                ConversationStage.AWAITING_HOLD_DECISION,
-            )
-
-        if intent == "cancellation":
-            message = self._reset_session_state(session_state)
-            return message, ConversationStage.INTENT_IDENTIFICATION
-
-        return (
-            "You can ask me to place a hold or request another quote.",
-            ConversationStage.AWAITING_HOLD_DECISION,
+        result = await self.booking_workflow.create_hold(
+            contractor_id=hold_inputs["contractor_id"],
+            user_id=user_id or "anonymous_user",
+            ttl_secs=settings.HOLD_TTL_SECS,
+            payload=payload,
+            session_id=session_id,
+            trace_id=trace_id,
         )
 
-    async def _handle_confirmation_stage(
+        if result.ok and result.hold_token:
+            slots["hold_token"] = result.hold_token
+            slots["hold_expires_at"] = result.expires_at
+            reply = decision.reply_text or result.message
+            # After a successful hold, suggest confirmation next
+            self._set_suggested_action(session_state, "confirm")
+            return ConversationOutcome(reply, ConversationStage.HOLD, ConversationSubStage.HOLD_PLACED)
+
+        reply = decision.reply_text or result.message
+        # Hold not successful, keep suggesting hold flow
+        self._set_suggested_action(session_state, "hold")
+        return ConversationOutcome(reply, ConversationStage.HOLD, ConversationSubStage.HOLD_PENDING)
+
+    async def _handle_confirm(
         self,
         *,
-        intent_result: IntentResult,
+        decision: OrchestratorDecision,
         session_state: dict[str, Any],
         session_id: str,
-        user_id: str | None,
+        user_id: Optional[str],
         trace_id: str,
-    ) -> tuple[str, ConversationStage]:
-        intent = intent_result.intent
-        slots = session_state.get("slots", {})
+    ) -> ConversationOutcome:
+        booking_inputs, missing = validate_booking_inputs(session_state)
+        if missing:
+            question = self.intent_service.generate_clarifying_question(missing)
+            prompt = question or "I need the start time before I can book."
+            return ConversationOutcome(prompt, ConversationStage.BOOKING, ConversationSubStage.CONFIRMATION_PENDING)
 
-        if intent in {"search", "quote"}:
-            return await self._handle_discovery_stage(
-                stage=ConversationStage.INTENT_IDENTIFICATION,
-                intent_result=intent_result,
-                session_state=session_state,
-                session_id=session_id,
-                user_id=user_id,
-                trace_id=trace_id,
-            )
-
-        if intent == "cancellation":
-            message = self._reset_session_state(session_state)
-            return message, ConversationStage.INTENT_IDENTIFICATION
-
-        if intent != "confirmation":
-            scheduled_iso = (
-                intent_result.slots.get("scheduled_start_iso")
-                or slots.get("scheduled_start_iso")
-            )
-            scheduled_phrase = (
-                intent_result.slots.get("scheduled_phrase")
-                or slots.get("scheduled_phrase")
-            )
-
-            if scheduled_iso:
-                try:
-                    scheduled_dt = datetime.fromisoformat(scheduled_iso)
-                    scheduled_text = scheduled_dt.strftime("%B %d at %I:%M %p")
-                except ValueError:
-                    scheduled_text = scheduled_phrase or "that time"
-                message = (
-                    f"Just to confirm, you'd like the work scheduled for {scheduled_text.strip()}. "
-                    "Should I go ahead and confirm the booking?"
-                )
-            elif scheduled_phrase:
-                message = (
-                    f"Just to confirm, you'd like the work scheduled for {scheduled_phrase.strip()}. "
-                    "Should I go ahead and confirm the booking?"
-                )
-            else:
-                message = "When you're ready to book, just say confirm."
-
-            return message, ConversationStage.AWAITING_BOOKING_CONFIRMATION
-
-        hold_token = slots.get("hold_token")
-        if not hold_token:
-            return (
-                "I don't have a hold yet. Ask me to hold a contractor first.",
-                ConversationStage.AWAITING_HOLD_DECISION,
-            )
-
-        start_iso = slots.get("scheduled_start_iso")
-        if not start_iso:
-            return (
-                "What day and time should I schedule the work?",
-                ConversationStage.AWAITING_BOOKING_CONFIRMATION,
-            )
-
+        start_iso = booking_inputs["start_iso"]
         try:
-            start_ts = datetime.fromisoformat(start_iso)
+            start_ts = datetime.fromisoformat(start_iso) if start_iso else None
         except ValueError:
-            return (
-                "I couldn't read that time. Could you restate the date and time?",
-                ConversationStage.AWAITING_BOOKING_CONFIRMATION,
+            return ConversationOutcome(
+                "I couldn't interpret that time. Could you restate the date and time?",
+                ConversationStage.BOOKING,
+                ConversationSubStage.CONFIRMATION_PENDING,
             )
 
-        quantity = slots.get("quantity") or 2
-        try:
-            quantity_value = float(quantity)
-        except (TypeError, ValueError):
-            quantity_value = 2.0
+        if start_ts is None:
+            return ConversationOutcome(
+                "What day and time should I schedule the work?",
+                ConversationStage.BOOKING,
+                ConversationSubStage.CONFIRMATION_PENDING,
+            )
 
-        end_ts = start_ts + timedelta(hours=quantity_value)
+        # Before actually confirming, present a concise summary and ask for explicit approval
+        confirm_meta = session_state.setdefault("_confirm", {})
+        awaiting = bool(confirm_meta.get("awaiting_user_confirmation"))
+
+        quantity = booking_inputs["quantity"]
+        end_ts = start_ts + timedelta(hours=quantity)
         end_iso = end_ts.isoformat()
 
-        contractor_id = slots.get("contractor_id")
-        specialization_id = slots.get("specialization_id") or slots.get("specialization")
-        if not contractor_id or not specialization_id:
-            return (
-                "I need to know which contractor and service we're booking. Could you confirm that?",
-                ConversationStage.AWAITING_BOOKING_CONFIRMATION,
+        # If we haven't presented the summary yet, do so now and wait for the user's confirmation
+        if not awaiting:
+            slots = session_state.get("slots", {})
+            specialization_id = booking_inputs["specialization_id"] or slots.get("specialization_id")
+            # Humanize specialization id
+            specialization_label = (
+                specialization_id.replace("-", " ").title() if isinstance(specialization_id, str) else "the selected service"
+            )
+            area = slots.get("area") or "the chosen area"
+            contractor_id = booking_inputs["contractor_id"] or slots.get("contractor_id")
+
+            # Try to find contractor name from previously found providers
+            contractor_name = None
+            providers = session_state.get("providers") or []
+            if isinstance(providers, list) and contractor_id:
+                for p in providers:
+                    if str(p.get("contractor_id")) == str(contractor_id):
+                        contractor_name = p.get("name") or p.get("company_name")
+                        break
+
+            # Try to include the latest quote amount if present
+            amount_text = None
+            quote = (session_state.get("quotes") or {}).get("latest") or {}
+            amt = quote.get("amount")
+            currency = quote.get("currency") or "USD"
+            if isinstance(amt, (int, float)):
+                amount_text = f"approximately ${amt:,.2f} {currency}"
+
+            # Friendly time string in local US timezone inferred from area/provider
+            tz_key = self._resolve_us_timezone(session_state)
+            try:
+                local_dt = start_ts.astimezone(ZoneInfo(tz_key))
+            except Exception:
+                local_dt = start_ts
+            when_text = local_dt.strftime("%b %d at %I:%M %p")
+
+            parts = [
+                f"Please confirm: {specialization_label}",
+                f"in {area}",
+            ]
+            if contractor_name:
+                parts.append(f"with {contractor_name}")
+            parts.append(f"starting {when_text}")
+            if amount_text:
+                parts.append(f"for {amount_text}")
+            summary = ", ".join(parts) + ". Shall I confirm the booking?"
+
+            # Mark that we've presented the summary and stash computed times
+            confirm_meta["awaiting_user_confirmation"] = True
+            confirm_meta["start_iso"] = start_iso
+            confirm_meta["end_iso"] = end_iso
+            # We're explicitly asking for confirmation
+            self._set_suggested_action(session_state, "confirm")
+
+            return ConversationOutcome(summary, ConversationStage.BOOKING, ConversationSubStage.CONFIRMATION_PENDING)
+
+        # If we are awaiting confirmation, only proceed when the user's intent is confirmation
+        if decision.intent_result.intent != "confirmation":
+            return ConversationOutcome(
+                "If everything looks good, say 'confirm'. Or tell me what you'd like to change.",
+                ConversationStage.BOOKING,
+                ConversationSubStage.CONFIRMATION_PENDING,
             )
 
         payload = {
-            "slots": slots,
-            "hold_token": hold_token,
-            "idem_key": hold_token,
+            "slots": session_state.get("slots", {}),
+            "hold_token": booking_inputs.get("hold_token"),
+            "idem_key": booking_inputs.get("hold_token") or start_iso,
         }
 
-        booking_result = await self.booking_workflow.confirm_booking(
-            contractor_id=contractor_id,
-            specialization_id=specialization_id,
-            start_iso=start_iso,
-            end_iso=end_iso,
+        result = await self.booking_workflow.confirm_booking(
+            contractor_id=booking_inputs["contractor_id"],
+            specialization_id=booking_inputs["specialization_id"],
+            start_iso=confirm_meta.get("start_iso") or start_iso,
+            end_iso=confirm_meta.get("end_iso") or end_iso,
             payload=payload,
             user_id=user_id or "anonymous_user",
             session_id=session_id,
             trace_id=trace_id,
         )
 
-        if booking_result.ok:
-            slots["booking_ref"] = booking_result.booking_ref
-            slots["booking_id"] = booking_result.booking_id
-            return booking_result.message, ConversationStage.BOOKING_CONFIRMED
+        slots = session_state.setdefault("slots", {})
+        if result.ok:
+            # Clear confirmation meta after successful booking
+            session_state.pop("_confirm", None)
+            self._set_suggested_action(session_state, None)
+            slots["booking_ref"] = result.booking_ref
+            slots["booking_id"] = result.booking_id
+            reply = decision.reply_text or result.message
+            return ConversationOutcome(reply, ConversationStage.COMPLETE, ConversationSubStage.BOOKING_CONFIRMED)
 
-        error_message = booking_result.message or "I couldn't confirm that booking due to a conflict."
-        return error_message, ConversationStage.AWAITING_BOOKING_CONFIRMATION
+        reply = decision.reply_text or result.message or "I hit a conflict while confirming that booking."
+        return ConversationOutcome(reply, ConversationStage.BOOKING, ConversationSubStage.CONFIRMATION_PENDING)
 
-    def _handle_completed_stage(
+    async def _handle_status(
         self,
+        decision: OrchestratorDecision,
         session_state: dict[str, Any],
-    ) -> tuple[str, ConversationStage]:
+        user_id: Optional[str],
+    ) -> str:
         slots = session_state.get("slots", {})
-        booking_ref = slots.get("booking_ref")
-        if booking_ref:
-            message = (
-                f"Your booking is confirmed under reference {booking_ref}. "
-                "Let me know if you need help with anything else."
-            )
-        else:
-            message = "Everything is wrapped up. Say the word if you need another booking."
-        return message, ConversationStage.COMPLETED
+        booking_ref = decision.slots.get("booking_ref") or slots.get("booking_ref")
+        status = await self.query_booking_status(booking_ref=booking_ref, user_id=user_id)
+        return self._format_status_reply(status)
+
+    def _handle_stuck(
+        self,
+        *,
+        session_state: dict[str, Any],
+        previous_stage: ConversationStage,
+        intent: Optional[str],
+    ) -> ConversationOutcome:
+        summary = self._summarize_slots(session_state.get("slots", {}))
+        base = "It sounds like we're going in circles, so I reset things to start fresh."
+        if summary:
+            base += f" Previously we noted: {summary}."
+        message = f"{base} What service do you need and where should I search?"
+        self._reset_session_state(session_state)
+        return ConversationOutcome(message, ConversationStage.DISCOVERY, ConversationSubStage.COLLECTING_SLOTS)
+
+    @staticmethod
+    def _summarize_slots(slots: dict[str, Any]) -> str:
+        if not slots:
+            return ""
+
+        specialization = slots.get("specialization_id") or slots.get("specialization")
+        area = slots.get("area")
+        contractor = slots.get("contractor_id")
+        pieces = []
+        if specialization:
+            pieces.append(f"service: {specialization}")
+        if area:
+            pieces.append(f"area: {area}")
+        if contractor:
+            pieces.append(f"contractor: {contractor}")
+        if slots.get("scheduled_start_iso"):
+            pieces.append(f"start: {slots['scheduled_start_iso']}")
+        return ", ".join(pieces)
+
+    @staticmethod
+    def _format_status_reply(status: dict[str, Any]) -> str:
+        bookings = status.get("bookings") or []
+        if not bookings:
+            return "I don't see any bookings on file yet."
+
+        latest = bookings[0]
+        ref = latest.get("booking_ref") or latest.get("booking_id")
+        start = latest.get("start_ts") or latest.get("start")
+        contractor = latest.get("contractor_id")
+        parts = ["Here's what I found:"]
+        if ref:
+            parts.append(f"reference {ref}")
+        if contractor:
+            parts.append(f"contractor {contractor}")
+        if start:
+            parts.append(f"starting {start}")
+        return ", ".join(parts) + "."
+
+    @staticmethod
+    def _greeting_prefix(session_state: dict[str, Any]) -> str:
+        meta = session_state.setdefault("_stage_meta", {})
+        if not meta.get("greeted"):
+            meta["greeted"] = True
+            return "Hi there! I'm your VoiceAI scheduling assistant. "
+        return ""
 
     def _reset_session_state(self, session_state: dict[str, Any]) -> str:
-        """Clear conversation-specific details while keeping the session id."""
-
         session_state.pop("providers", None)
         session_state.pop("quotes", None)
         session_state["slots"] = {}
+        self._set_suggested_action(session_state, None)
         return "Okay, I've cleared the current request. What service should we look at next?"
+
+    @staticmethod
+    def _set_suggested_action(session_state: dict[str, Any], action: Optional[str]) -> None:
+        meta = session_state.setdefault("_stage_meta", {})
+        if action:
+            meta["last_suggested_action"] = action
+        else:
+            meta.pop("last_suggested_action", None)
+
+    @staticmethod
+    def _resolve_us_timezone(session_state: dict[str, Any]) -> str:
+        """Resolve a US timezone for display based on the area or provider location."""
+        default_tz = "America/New_York"
+        city_map = {
+            "austin": "America/Chicago",
+            "san antonio": "America/Chicago",
+            "boston": "America/New_York",
+            "new york": "America/New_York",
+            "miami": "America/New_York",
+            "chicago": "America/Chicago",
+            "denver": "America/Denver",
+            "phoenix": "America/Phoenix",
+            "seattle": "America/Los_Angeles",
+            "los angeles": "America/Los_Angeles",
+        }
+        slots = session_state.get("slots", {}) or {}
+        area = slots.get("area")
+        if isinstance(area, str):
+            key = area.strip().lower()
+            if key in city_map:
+                return city_map[key]
+        # Try providers list
+        providers = session_state.get("providers") or []
+        contractor_id = slots.get("contractor_id")
+        if isinstance(providers, list) and contractor_id:
+            for p in providers:
+                if str(p.get("contractor_id")) == str(contractor_id):
+                    loc = p.get("area") or p.get("location")
+                    if isinstance(loc, str):
+                        key = loc.strip().lower()
+                        if key in city_map:
+                            return city_map[key]
+                    break
+        return default_tz

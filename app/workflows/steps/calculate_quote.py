@@ -84,7 +84,7 @@ def make_calculate_quote_step(contractor_service: ContractorService) -> Step:
             else ""
         )
 
-        closing = " Let me know if you'd like me to place a hold."
+        closing = " Would you like me to book it? What day and time should I schedule it?"
         message = f"{intro}{rate_sentence}{total_sentence}{closing}".strip()
 
         return StepOutput(

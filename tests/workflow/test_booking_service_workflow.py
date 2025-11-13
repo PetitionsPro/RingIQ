@@ -3,7 +3,8 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
-from app.conversation.stages import ConversationStage
+from app.conversation import stages as stage_utils
+from app.conversation.stages import ConversationStage, ConversationSubStage
 from app.services.booking_service import BookingService
 from app.services.intent_service import IntentResult
 from app.workflows.booking_workflow import (
@@ -112,6 +113,30 @@ class FakeSessionService:
         updated["slots"] = merged_slots
         return updated
 
+    def update_stage(
+        self,
+        session_state: Dict[str, Any],
+        stage: ConversationStage,
+        *,
+        sub_stage: Optional[ConversationSubStage] = None,
+    ):
+        return stage_utils.set_stage(session_state, stage, sub_stage=sub_stage)
+
+    def mark_stage_retry(
+        self,
+        session_state: Dict[str, Any],
+        stage: ConversationStage,
+        *,
+        intent: Optional[str] = None,
+    ):
+        return stage_utils.mark_stage_retry(session_state, stage, intent=intent)
+
+    def record_prompt(self, session_state: Dict[str, Any], prompt: str) -> None:
+        stage_utils.set_last_prompt(session_state, prompt)
+
+    def last_prompt(self, session_state: Dict[str, Any]) -> Optional[str]:
+        return stage_utils.get_last_prompt(session_state)
+
 
 class FakeIntentService:
     def __init__(self, result: IntentResult, missing: Optional[Dict[str, List[str]]] = None, questions: Optional[Dict[str, str]] = None):
@@ -217,7 +242,7 @@ async def test_initial_turn_advances_to_quote_stage():
 
     assert "Hi there" in response["reply_text"]
     assert "Quote ready" in response["reply_text"]
-    assert session_service.state["flow_stage"] == ConversationStage.QUOTE_PRESENTED.value
+    assert session_service.state["flow_stage"] == ConversationStage.QUOTE.value
     assert session_service.state["slots"]["contractor_id"] == "contractor-1"
     assert "generate_quote" in workflow.calls
 
@@ -225,7 +250,7 @@ async def test_initial_turn_advances_to_quote_stage():
 @pytest.mark.asyncio
 async def test_hold_request_places_hold_and_updates_stage():
     initial_state = {
-        "flow_stage": ConversationStage.QUOTE_PRESENTED.value,
+        "flow_stage": ConversationStage.QUOTE.value,
         "slots": {"contractor_id": "contractor-1"},
         "providers": [{"contractor_id": "contractor-1"}],
     }
@@ -252,7 +277,7 @@ async def test_hold_request_places_hold_and_updates_stage():
     )
 
     assert "Hold in place" in response["reply_text"]
-    assert session_service.state["flow_stage"] == ConversationStage.HOLD_PLACED.value
+    assert session_service.state["flow_stage"] == ConversationStage.HOLD.value
     assert session_service.state["slots"]["hold_token"] == "token-1"
     assert "create_hold" in workflow.calls
 
@@ -260,7 +285,7 @@ async def test_hold_request_places_hold_and_updates_stage():
 @pytest.mark.asyncio
 async def test_confirmation_turn_confirms_booking():
     initial_state = {
-        "flow_stage": ConversationStage.HOLD_PLACED.value,
+        "flow_stage": ConversationStage.HOLD.value,
         "slots": {
             "contractor_id": "contractor-1",
             "specialization_id": "plumbing",
@@ -298,6 +323,6 @@ async def test_confirmation_turn_confirms_booking():
     )
 
     assert "Booking confirmed" in response["reply_text"]
-    assert session_service.state["flow_stage"] == ConversationStage.BOOKING_CONFIRMED.value
+    assert session_service.state["flow_stage"] == ConversationStage.COMPLETE.value
     assert session_service.state["slots"]["booking_ref"] == "BR-ABC"
     assert "confirm_booking" in workflow.calls

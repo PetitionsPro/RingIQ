@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.conversation import stages as stage_utils
+from app.conversation.stages import ConversationStage, ConversationSubStage
 from app.services.booking_service import BookingService
 from app.services.intent_service import IntentService
 
@@ -126,6 +128,30 @@ class MemorySessionService:
         merged_slots.update(slots)
         updated["slots"] = merged_slots
         return updated
+
+    def update_stage(
+        self,
+        session_state: Dict[str, Any],
+        stage: ConversationStage,
+        *,
+        sub_stage: Optional[ConversationSubStage] = None,
+    ):
+        return stage_utils.set_stage(session_state, stage, sub_stage=sub_stage)
+
+    def mark_stage_retry(
+        self,
+        session_state: Dict[str, Any],
+        stage: ConversationStage,
+        *,
+        intent: Optional[str] = None,
+    ):
+        return stage_utils.mark_stage_retry(session_state, stage, intent=intent)
+
+    def record_prompt(self, session_state: Dict[str, Any], prompt: str) -> None:
+        stage_utils.set_last_prompt(session_state, prompt)
+
+    def last_prompt(self, session_state: Dict[str, Any]) -> Optional[str]:
+        return stage_utils.get_last_prompt(session_state)
 
 
 class ScenarioContractorService:

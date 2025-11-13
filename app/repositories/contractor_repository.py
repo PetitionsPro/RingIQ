@@ -53,7 +53,6 @@ class ContractorRepository:
             LIMIT $3
         """
         
-        # Add wildcards for ILIKE pattern matching
         area_pattern = f"%{area}%"
         
         rows = await self.db.fetch(query, specialization_id, area_pattern, limit)
