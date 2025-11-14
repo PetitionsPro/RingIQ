@@ -30,6 +30,18 @@ class Settings(BaseSettings):
     LANGSMITH_ENDPOINT: str = "https://api.smith.langchain.com/otel/v1/traces"
     DEEPGRAM_KEY: str | None = None
     GOOGLE_TTS_KEY: str | None = None
+    
+    # Deepgram Configuration
+    DEEPGRAM_API_KEY: str | None = None
+    DEEPGRAM_ASR_MODEL: str = "nova-2"
+    DEEPGRAM_TTS_MODEL: str = "aura-asteria-en"
+    DEEPGRAM_TTS_ENCODING: str = "linear16"
+    DEEPGRAM_TTS_SAMPLE_RATE: int = 24000
+    
+    # Tracing Configuration
+    ENABLE_TRACING: bool = False
+    OTEL_EXPORTER_OTLP_ENDPOINT: str = "http://jaeger:4318"
+    
     LOCAL_TIMEZONE: str = "America/Chicago"
     APP_HOST: str = "0.0.0.0"
     APP_PORT: int = 8000

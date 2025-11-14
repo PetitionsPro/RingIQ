@@ -23,11 +23,13 @@ from app.services.contractor_service import ContractorService
 from app.services.hold_service import HoldService
 from app.services.booking_service import BookingService
 from app.services.intent_service import IntentService
+from app.services.deepgram_service import DeepgramService
 
 
 # Singletons
 _db: Database | None = None
 _redis: Redis | None = None
+_deepgram_service: DeepgramService | None = None
 
 
 def get_db() -> Database:
@@ -168,5 +170,22 @@ def get_booking_service() -> BookingService:
         contractor_service=get_contractor_service(),
         hold_service=get_hold_service(),
     )
+
+
+def get_deepgram_service() -> DeepgramService:
+    """Get or create the singleton DeepgramService instance.
+    
+    Returns:
+        DeepgramService instance
+        
+    Raises:
+        ValueError: If DEEPGRAM_API_KEY is not configured
+    """
+    global _deepgram_service
+    if _deepgram_service is None:
+        if not settings.DEEPGRAM_API_KEY:
+            raise ValueError("DEEPGRAM_API_KEY not configured")
+        _deepgram_service = DeepgramService(api_key=settings.DEEPGRAM_API_KEY)
+    return _deepgram_service
 
 

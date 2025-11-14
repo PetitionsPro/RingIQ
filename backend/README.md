@@ -68,7 +68,10 @@ docker compose logs -f app
 ## API Endpoints
 
 ### POST /chat/message
-Process a voice transcript and return the agent's response.
+Process a text message and return the agent's response.
+
+### POST /chat/audio
+Process audio input and return streaming audio response. See [Audio Testing Guide](../docs/AUDIO_TESTING.md) for detailed testing instructions.
 
 ### GET /health
 Health check endpoint that verifies connectivity to PostgreSQL and Redis.

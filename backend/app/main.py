@@ -8,9 +8,10 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.api import routes
+from app.api import routes, audio_routes
 from app.dependencies import get_db, get_redis
 from app.config import settings
+from app.tracing import setup_tracing, instrument_fastapi
 
 # Configure logging
 logging.basicConfig(
@@ -19,42 +20,21 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# LangSmith tracing integration - MUST be initialized before creating agents
+# Initialize OpenTelemetry tracing - MUST be done before creating agents
+setup_tracing()
+
+# LangSmith Agno instrumentation - MUST be initialized before creating agents
 try:
     from openinference.instrumentation.agno import AgnoInstrumentor
-    from opentelemetry import trace as trace_api
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     
     if settings.LANGSMITH_API_KEY:
-        # Configure the tracer provider for LangSmith
-        headers = {
-            "x-api-key": settings.LANGSMITH_API_KEY,
-            "Langsmith-Project": settings.LANGSMITH_PROJECT,
-        }
-        
-        tracer_provider = TracerProvider()
-        tracer_provider.add_span_processor(
-            SimpleSpanProcessor(
-                OTLPSpanExporter(
-                    endpoint=settings.LANGSMITH_ENDPOINT,
-                    headers=headers
-                )
-            )
-        )
-        trace_api.set_tracer_provider(tracer_provider=tracer_provider)
-        
         # Start instrumenting Agno BEFORE any agents are created
         AgnoInstrumentor().instrument()
-        
-        logger.info(f"LangSmith tracing initialized (Project: {settings.LANGSMITH_PROJECT})")
-    else:
-        logger.info("LangSmith API key not configured. Skipping tracing.")
+        logger.info(f"Agno instrumentation initialized (Project: {settings.LANGSMITH_PROJECT})")
 except ImportError:
-    logger.info("LangSmith packages not installed.")
+    logger.info("Agno instrumentation packages not installed.")
 except Exception as e:
-    logger.warning(f"LangSmith initialization failed: {e}")
+    logger.warning(f"Agno instrumentation failed: {e}")
 
 
 @asynccontextmanager
@@ -106,9 +86,12 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# Instrument FastAPI with OpenTelemetry
+instrument_fastapi(app)
 
 # Register API routes
 app.include_router(routes.router)
+app.include_router(audio_routes.router)
 
 
 # Root endpoint
@@ -123,6 +106,20 @@ async def root():
         "name": "Voice Booking API",
         "version": "1.0.0",
         "status": "running"
+    }
+
+
+# Health check endpoint
+@app.get("/health")
+async def health():
+    """Health check endpoint for monitoring.
+    
+    Returns:
+        Dictionary with health status
+    """
+    return {
+        "status": "healthy",
+        "service": "voice-booking-api"
     }
 
 
