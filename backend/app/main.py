@@ -7,6 +7,7 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import routes, audio_routes
 from app.dependencies import get_db, get_redis
@@ -84,6 +85,17 @@ app = FastAPI(
     description="Voice-driven booking system for home-services contractors",
     version="1.0.0",
     lifespan=lifespan
+)
+
+# Configure CORS for frontend access
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],  # Frontend URLs
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["X-Trace-Id", "X-Transcript", "X-Reply-Text", "X-Deepgram-Request-Id", 
+                    "X-Timing-STT-Ms", "X-Timing-Orchestrator-Ms", "X-Timing-TTS-Ms"]
 )
 
 # Instrument FastAPI with OpenTelemetry

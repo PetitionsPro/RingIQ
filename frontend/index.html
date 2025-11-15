@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voice Booking - Push to Talk</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="container">
+        <h1>Voice Booking System</h1>
+        <p class="subtitle">Press and hold the button to speak</p>
+        
+        <div class="session-info">
+            <label for="sessionId">Session ID:</label>
+            <input type="text" id="sessionId" placeholder="Enter session ID or generate one">
+            <button id="generateSession">Generate New</button>
+        </div>
+        <p class="session-note">💡 Sessions last 1 hour. Use the same ID to continue a conversation.</p>
+
+        <div class="recording-area">
+            <button id="recordButton" class="record-btn">
+                <span class="icon">🎤</span>
+                <span class="text">Hold to Speak</span>
+            </button>
+            <div id="status" class="status">Ready</div>
+        </div>
+
+        <div class="transcript-area">
+            <div class="transcript-box">
+                <h3>Your Message:</h3>
+                <div id="userTranscript" class="transcript-content">-</div>
+            </div>
+            <div class="transcript-box">
+                <h3>System Response:</h3>
+                <div id="systemResponse" class="transcript-content">-</div>
+            </div>
+        </div>
+
+        <div class="conversation-history">
+            <h3>Conversation History</h3>
+            <div id="history" class="history-content"></div>
+        </div>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>

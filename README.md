@@ -15,6 +15,17 @@ A voice-driven booking system for home-services contractors.
 └── README.md          # This file
 ```
 
+## Frontend
+
+A simple push-to-talk web interface for voice interactions. See [frontend/README.md](frontend/README.md) for details.
+
+**Quick Start:**
+```bash
+cd frontend
+python -m http.server 3000
+```
+Then open http://localhost:3000 in your browser.
+
 ## Backend
 
 The backend is a FastAPI-based system with the following features:
@@ -35,9 +46,34 @@ The backend is a FastAPI-based system with the following features:
 
 ## Quick Start
 
-**New to the project?** See [QUICKSTART.md](QUICKSTART.md) for a 5-minute setup guide.
+### Complete System (Backend + Frontend)
 
-For detailed backend setup and development instructions, see [backend/README.md](backend/README.md).
+1. **Start Backend**
+   ```bash
+   cd backend
+   cp .env.example .env
+   # Edit .env and add your API keys (DEEPGRAM_API_KEY, OPENAI_API_KEY, etc.)
+   docker compose up -d
+   ```
+
+2. **Start Frontend**
+   ```bash
+   cd frontend
+   python -m http.server 3000
+   ```
+
+3. **Open Browser**
+   - Frontend UI: http://localhost:3000
+   - API Docs: http://localhost:8000/docs
+
+4. **Try It Out**
+   - Press and hold the microphone button
+   - Say "I need a plumber in Brooklyn"
+   - Release and listen to the response!
+
+**New to the project?** See [frontend/QUICKSTART.md](frontend/QUICKSTART.md) for detailed setup.
+
+For backend-only setup and development, see [backend/README.md](backend/README.md).
 
 ## Backend Setup with Docker
 
