@@ -52,7 +52,7 @@ def make_confirm_booking_step(confirm_booking: ConfirmBookingCallable) -> Step:
         if result.get("ok"):
             message = (
                 "Your booking is confirmed! Reference "
-                f"{result.get('booking_ref')} — I'll send the contractor details shortly."
+                f"{result.get('booking_ref')} - I'll send the contractor details shortly."
             )
         else:
             message = "I wasn't able to confirm the booking due to a conflict."

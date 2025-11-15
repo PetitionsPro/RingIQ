@@ -7,6 +7,7 @@ import logging
 import time
 from uuid import uuid4
 from typing import Optional
+import unicodedata
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -24,6 +25,35 @@ logger = logging.getLogger(__name__)
 
 # Create router
 router = APIRouter()
+
+
+def sanitize_header_value(value: str) -> str:
+    """Sanitize string for use in HTTP headers.
+    
+    HTTP headers must be ASCII/latin-1 compatible. This function:
+    - Replaces Unicode characters with ASCII equivalents
+    - Removes characters that can't be encoded
+    
+    Args:
+        value: String to sanitize
+        
+    Returns:
+        ASCII-safe string suitable for HTTP headers
+    """
+    if not value:
+        return ""
+    
+    # Normalize Unicode characters to closest ASCII equivalent
+    # NFD = decompose, then filter out combining marks
+    normalized = unicodedata.normalize('NFKD', value)
+    
+    # Encode to ASCII, replacing unencodable characters
+    ascii_bytes = normalized.encode('ascii', errors='replace')
+    
+    # Decode back to string, replacing ? with -
+    result = ascii_bytes.decode('ascii').replace('?', '-')
+    
+    return result
 
 
 @router.post("/chat/audio")
@@ -359,8 +389,8 @@ async def chat_audio(
             media_type="audio/wav",
             headers={
                 "X-Trace-Id": trace_id,
-                "X-Transcript": transcript,
-                "X-Reply-Text": reply_text,
+                "X-Transcript": sanitize_header_value(transcript),
+                "X-Reply-Text": sanitize_header_value(reply_text),
                 "X-Deepgram-Request-Id": f"asr:{asr_request_id},tts:{tts_request_id}",
                 "X-Timing-STT-Ms": str(transcribe_duration_ms),
                 "X-Timing-Orchestrator-Ms": str(orchestrator_duration_ms),

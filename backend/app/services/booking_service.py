@@ -259,6 +259,9 @@ class BookingService:
             session_state = await self.session_service.load_session_state(session_id) or {}
             previous_stage = get_stage(session_state)
             previous_sub_stage = get_sub_stage(session_state)
+            
+            # Record user message in conversation history
+            self.session_service.record_user_message(session_state, transcript)
 
             decision = await self.orchestrator.decide(
                 transcript=transcript,
@@ -675,10 +678,19 @@ class BookingService:
         intent: Optional[str],
     ) -> ConversationOutcome:
         summary = self._summarize_slots(session_state.get("slots", {}))
-        base = "It sounds like we're going in circles, so I reset things to start fresh."
+        
+        # Use natural, human-like language instead of exposing technical details
         if summary:
-            base += f" Previously we noted: {summary}."
-        message = f"{base} What service do you need and where should I search?"
+            message = (
+                f"Let me make sure I have this right. You mentioned {summary}. "
+                "To help you find the right contractor, what service do you need and where are you located?"
+            )
+        else:
+            message = (
+                "I want to make sure I understand correctly. "
+                "What type of service are you looking for, and what area are you in?"
+            )
+        
         self._reset_session_state(session_state)
         return ConversationOutcome(message, ConversationStage.DISCOVERY, ConversationSubStage.COLLECTING_SLOTS)
 
@@ -733,7 +745,7 @@ class BookingService:
         session_state.pop("quotes", None)
         session_state["slots"] = {}
         self._set_suggested_action(session_state, None)
-        return "Okay, I've cleared the current request. What service should we look at next?"
+        return "No problem! Let's start fresh. What service can I help you find?"
 
     @staticmethod
     def _set_suggested_action(session_state: dict[str, Any], action: Optional[str]) -> None:

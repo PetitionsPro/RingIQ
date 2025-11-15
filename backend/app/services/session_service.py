@@ -134,6 +134,26 @@ class SessionService:
         from app.conversation import stages as stage_utils
 
         stage_utils.set_last_prompt(session_state, prompt)
+        
+        # Also maintain conversation history (last 3 exchanges)
+        history = session_state.setdefault("_conversation_history", [])
+        history.append({"role": "assistant", "content": prompt})
+        # Keep only last 6 messages (3 exchanges = 3 user + 3 assistant)
+        if len(history) > 6:
+            session_state["_conversation_history"] = history[-6:]
+
+    def record_user_message(self, session_state: dict[str, Any], message: str) -> None:
+        """Record user message in conversation history."""
+        history = session_state.setdefault("_conversation_history", [])
+        history.append({"role": "user", "content": message})
+        # Keep only last 6 messages (3 exchanges)
+        if len(history) > 6:
+            session_state["_conversation_history"] = history[-6:]
+    
+    def get_conversation_history(self, session_state: dict[str, Any], limit: int = 6) -> list[dict[str, str]]:
+        """Get recent conversation history."""
+        history = session_state.get("_conversation_history", [])
+        return history[-limit:] if history else []
 
     def last_prompt(self, session_state: dict[str, Any]) -> Optional[str]:
         """Return the last prompt sent to the user if recorded."""

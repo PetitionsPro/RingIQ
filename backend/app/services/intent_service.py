@@ -38,19 +38,19 @@ class IntentService:
     def __init__(self):
         """Initialize the intent service with OpenAI LLM agent."""
         self._agent = None
-        if settings.OPENAI_API_KEY:
+        # Only initialize LLM if explicitly enabled
+        if settings.USE_LLM_INTENT_DETECTION and settings.OPENAI_API_KEY:
             try:
                 self._agent = Agent(
                     model=OpenAIChat(
                         id=settings.OPENAI_MODEL_ID,
-                        api_key=settings.OPENAI_API_KEY
+                        api_key=settings.OPENAI_API_KEY,
+                        timeout=3.0,  # 3 second timeout for faster failure
                     ),
                     description="Intent detection agent for voice booking system",
                     instructions=[
                         "You are an intent classifier for a voice booking system.",
-                        "Analyze user transcripts and identify their intent.",
-                        "Extract relevant information like service type, location, dates, and times.",
-                        "Always respond with valid JSON only, no additional text.",
+                        "Respond with JSON only, no explanation.",
                     ],
                     markdown=False,
                 )
@@ -64,9 +64,10 @@ class IntentService:
         transcript: str,
         session_state: dict[str, Any]
     ) -> IntentResult:
-        """LLM-based intent detection with structured output.
+        """Intent detection with LLM or rule-based fallback.
         
         Uses OpenAI GPT to classify intent and extract slots from user transcript.
+        Falls back to rules if LLM is disabled or unavailable.
         
         Args:
             transcript: User transcript text
@@ -76,17 +77,28 @@ class IntentService:
             IntentResult with detected intent, slots, and confidence
             
         """
-        if not self._agent:
-            # Fallback to rules if LLM not available
-            return self._detect_with_rules(transcript, session_state)
+        # If LLM is disabled, use rules only
+        if not settings.USE_LLM_INTENT_DETECTION:
+            result = self._detect_with_rules(transcript, session_state)
+            print(f"[Intent] Rule-based detection (LLM disabled): {result.intent} (confidence: {result.confidence})")
+            return result
         
+        # If LLM is not available, fallback to rules
+        if not self._agent:
+            result = self._detect_with_rules(transcript, session_state)
+            print(f"[Intent] Rule-based detection (LLM unavailable): {result.intent} (confidence: {result.confidence})")
+            return result
+        
+        # Use LLM for all intent detection (default behavior)
         try:
-            # Use LLM for intent detection
             result = await self._detect_with_llm(transcript, session_state)
+            print(f"[Intent] LLM detection: {result.intent} (confidence: {result.confidence}, slots: {list(result.slots.keys())})")
             return result
         except Exception as e:
-            print(f"LLM intent detection failed: {e}, falling back to rules")
-            return self._detect_with_rules(transcript, session_state)
+            print(f"[Intent] LLM detection failed: {e}, falling back to rules")
+            result = self._detect_with_rules(transcript, session_state)
+            print(f"[Intent] Fallback to rules: {result.intent} (confidence: {result.confidence})")
+            return result
     
     async def _detect_with_llm(
         self,
@@ -102,40 +114,54 @@ class IntentService:
         Returns:
             IntentResult with detected intent, slots, and confidence
         """
-        current_stage = session_state.get("flow_stage", "intent_identification")
+        # OPTIMIZATION: Include conversation history and stage for context
         existing_slots = session_state.get("slots", {})
+        current_stage = session_state.get("flow_stage", "discovery")
+        conversation_history = session_state.get("_conversation_history", [])
         
-        prompt = f"""Analyze this user message and classify the intent.
+        # Only include relevant slots (not full session state)
+        context_slots = {
+            k: v for k, v in existing_slots.items() 
+            if k in ["specialization", "area", "contractor_id"]
+        }
+        
+        # Format conversation history (last 3 exchanges)
+        history_text = ""
+        if conversation_history:
+            recent_history = conversation_history[-6:]  # Last 3 exchanges (6 messages)
+            history_lines = []
+            for msg in recent_history:
+                role = "AI" if msg["role"] == "assistant" else "User"
+                history_lines.append(f"{role}: {msg['content']}")
+            history_text = "\n".join(history_lines)
+        
+        prompt = f"""Classify intent and extract slots from the user's latest message.
 
-User message: "{transcript}"
+Conversation History:
+{history_text if history_text else "No previous messages"}
 
-Current conversation stage: {current_stage}
-Existing context: {json.dumps(existing_slots, indent=2)}
+Current Stage: {current_stage}
+Existing Slots: {json.dumps(context_slots) if context_slots else "none"}
 
-Classify the intent as one of:
-- "search": User wants to find a contractor (plumber, electrician, etc.)
-- "quote": User wants pricing information
-- "hold": User wants to reserve/hold a contractor
-- "confirmation": User confirms a booking (says "confirm", "yes", "go ahead")
-- "cancellation": User wants to cancel (says "cancel", "stop", "nevermind")
-- "status": User asks about booking status
-- "unknown": Intent is unclear
+User's Latest Message: "{transcript}"
+
+Intents: search, quote, hold, confirmation, cancellation, status, unknown
 
 Extract these slots if present:
-- specialization: Service type (plumbing, electrical, carpentry, painting)
-- area: Location/city name
-- scheduled_phrase: Any date/time mentioned
+- specialization: Service type from this list:
+  * Trades: plumbing, electrical
+  * Remodeling: kitchen-remodeling, bathroom-remodeling, basement-finishing, flip-rehab
+  * Exterior: exterior-work, roofing, deck-building, stone-veneer
+  * Interior: indoor-painting, flooring
+- area: City name from: Austin, San Antonio, New York, Chicago, Seattle, Denver, Miami, Boston, Phoenix
+- scheduled_phrase: Any date/time mentioned (e.g., "tomorrow at 10 PM")
 - contractor_id: If referring to a specific contractor
+- quantity: Number of hours/units needed (extract number only)
+- unit: Time unit (hours, days)
+- booking_ref: Booking reference number (e.g., "BK-12345678")
 
-Respond with ONLY valid JSON in this exact format:
-{{
-  "intent": "search",
-  "confidence": 0.95,
-  "slots": {{
-    "specialization": "plumbing",
-    "area": "Brooklyn"
-  }}
-}}"""
+Respond with JSON only:
+{{"intent": "search", "confidence": 0.95, "slots": {{"specialization": "plumbing", "area": "Brooklyn", "quantity": 3, "unit": "hours"}}}}"""
 
         response = await self._agent.arun(prompt)
         response_text = response.content.strip()
@@ -164,40 +190,116 @@ Respond with ONLY valid JSON in this exact format:
                 schedule_slots = self._extract_schedule_slot(transcript, session_state)
                 slots.update(schedule_slots)
             
-            # Normalize area/location values (strip punctuation, extra spaces)
+            # Normalize and validate area/location values
             if "area" in slots and isinstance(slots["area"], str):
-                slots["area"] = self._normalize_area(str(slots["area"]))
+                normalized_area = self._normalize_area(str(slots["area"]))
+                # Validate against known contractor locations from database
+                valid_locations = {
+                    "austin": "Austin",
+                    "san antonio": "San Antonio",
+                    "new york": "New York",
+                    "chicago": "Chicago",
+                    "seattle": "Seattle",
+                    "denver": "Denver",
+                    "miami": "Miami",
+                    "boston": "Boston",
+                    "phoenix": "Phoenix",
+                }
+                # Try to match normalized area to valid locations
+                matched_location = valid_locations.get(normalized_area.lower())
+                if matched_location:
+                    slots["area"] = matched_location
+                else:
+                    # Keep the normalized area even if not in our list
+                    # (user might be in a nearby area)
+                    slots["area"] = normalized_area
+            
+            # Normalize quantity to integer
+            if "quantity" in slots:
+                try:
+                    slots["quantity"] = int(slots["quantity"])
+                except (ValueError, TypeError):
+                    # If LLM returned non-numeric, try to extract from transcript
+                    import re
+                    match = re.search(r'\b(\d+)\s*(hour|hr|day)', transcript.lower())
+                    if match:
+                        slots["quantity"] = int(match.group(1))
+                        slots["unit"] = "hours" if "hour" in match.group(2) or "hr" in match.group(2) else "days"
+            
+            # Default unit to hours if quantity present but no unit
+            if "quantity" in slots and "unit" not in slots:
+                slots["unit"] = "hours"
 
-            # Map specialization to specialization_id
+            # Map specialization to specialization_id (matches database specializations table)
             if "specialization" in slots:
                 # Known specializations and common variants mapped to canonical IDs
+                # These IDs must match the 'id' column in the specializations table
                 spec_map = {
-                    # trades
+                    # Trades
                     "plumbing": "plumbing",
                     "plumber": "plumbing",
+                    "pipe": "plumbing",
+                    "leak": "plumbing",
+                    "drain": "plumbing",
+                    "faucet": "plumbing",
+                    "sink": "plumbing",
+                    "toilet": "plumbing",
+                    
                     "electrical": "electrical",
                     "electrician": "electrical",
-                    "carpentry": "carpentry",
-                    "carpenter": "carpentry",
-                    "painting": "painting",
-                    "painter": "painting",
-                    # remodeling categories
+                    "wiring": "electrical",
+                    "outlet": "electrical",
+                    "circuit": "electrical",
+                    "breaker": "electrical",
+                    
+                    # Remodeling
                     "kitchen remodeling": "kitchen-remodeling",
                     "kitchen remodel": "kitchen-remodeling",
                     "kitchen": "kitchen-remodeling",
+                    "kitchen renovation": "kitchen-remodeling",
+                    
                     "bathroom remodeling": "bathroom-remodeling",
+                    "bathroom remodel": "bathroom-remodeling",
                     "bathroom": "bathroom-remodeling",
+                    "bathroom renovation": "bathroom-remodeling",
+                    
                     "basement finishing": "basement-finishing",
                     "basement": "basement-finishing",
-                    # exterior
+                    "basement remodel": "basement-finishing",
+                    
+                    "flip": "flip-rehab",
+                    "rehab": "flip-rehab",
+                    "flip and rehab": "flip-rehab",
+                    "renovation": "flip-rehab",
+                    
+                    # Exterior
                     "exterior": "exterior-work",
                     "exterior work": "exterior-work",
+                    "siding": "exterior-work",
+                    
                     "roofing": "roofing",
+                    "roof": "roofing",
+                    "shingles": "roofing",
+                    
                     "deck": "deck-building",
                     "deck building": "deck-building",
-                    # interior
-                    "flooring": "flooring",
+                    "patio": "deck-building",
+                    
                     "stone veneer": "stone-veneer",
+                    "stone": "stone-veneer",
+                    "veneer": "stone-veneer",
+                    
+                    # Interior
+                    "painting": "indoor-painting",
+                    "painter": "indoor-painting",
+                    "paint": "indoor-painting",
+                    "indoor painting": "indoor-painting",
+                    
+                    "flooring": "flooring",
+                    "floor": "flooring",
+                    "hardwood": "flooring",
+                    "tile": "flooring",
+                    "carpet": "flooring",
                 }
                 spec = str(slots["specialization"]).lower().strip()
                 # Try exact key first, then substring contains fallback
@@ -227,6 +329,27 @@ Respond with ONLY valid JSON in this exact format:
             # Fallback to rules
             return self._detect_with_rules(transcript, session_state)
     
+    def _is_simple_intent(self, transcript: str) -> bool:
+        """Check if transcript has clear intent keywords (fast path).
+        
+        Returns True if we can confidently detect intent without LLM.
+        """
+        transcript_lower = transcript.lower().strip()
+        
+        # Very short responses are usually simple
+        if len(transcript_lower.split()) <= 3:
+            return True
+        
+        # Clear confirmation/cancellation keywords
+        simple_keywords = [
+            "yes", "yeah", "yup", "sure", "ok", "okay", "confirm", "go ahead",
+            "no", "nope", "cancel", "stop", "nevermind",
+            "hold", "reserve", "book it", "book for", "schedule it", "schedule for",
+            "status", "check", "what's my",
+        ]
+        
+        return any(keyword in transcript_lower for keyword in simple_keywords)
+    
     def _detect_with_rules(
         self,
         transcript: str,
@@ -243,9 +366,14 @@ Respond with ONLY valid JSON in this exact format:
         """
         transcript_lower = transcript.lower()
         slots = self._extract_schedule_slot(transcript, session_state)
+        
+        # Log for debugging
+        existing_slots = session_state.get("slots", {})
+        print(f"[Rules] Transcript: '{transcript}'")
+        print(f"[Rules] Existing slots: {existing_slots}")
 
         # Simple keyword matching as fallback
-        if any(word in transcript_lower for word in ["confirm", "yes confirm", "go ahead"]):
+        if any(word in transcript_lower for word in ["confirm", "yes confirm", "go ahead", "book it", "book for", "schedule it", "schedule for"]):
             return IntentResult(intent="confirmation", slots=slots, confidence=0.95)
 
         if any(word in transcript_lower for word in ["cancel", "stop", "nevermind"]):
@@ -260,7 +388,25 @@ Respond with ONLY valid JSON in this exact format:
         if any(word in transcript_lower for word in ["find", "need", "want", "looking for"]):
             slots.update(self._extract_search_slots(transcript, session_state))
             return IntentResult(intent="search", slots=slots, confidence=0.6)
+        
+        # Check if user is providing location information (context-aware)
+        # This handles responses like "I am in Austin" or "I'm located in Austin"
+        if any(word in transcript_lower for word in [" in ", " near ", " around ", "located in", "located near", "i'm in", "i am in"]):
+            # Extract location
+            search_slots = self._extract_search_slots(transcript, session_state)
+            slots.update(search_slots)
+            print(f"[Rules] Location keywords found, extracted slots: {search_slots}")
+            # If we have existing specialization in session, this is continuing search
+            existing_spec = (session_state.get("slots", {}) or {}).get("specialization_id")
+            if existing_spec:
+                print(f"[Rules] Found existing specialization: {existing_spec}, intent=search")
+                return IntentResult(intent="search", slots=slots, confidence=0.8)
+            # Otherwise, might be providing location for first time
+            if slots.get("area"):
+                print(f"[Rules] Found area: {slots.get('area')}, intent=search")
+                return IntentResult(intent="search", slots=slots, confidence=0.7)
 
+        print(f"[Rules] No intent matched, returning unknown with slots: {slots}")
         return IntentResult(intent="unknown", slots=slots, confidence=0.3)
     
     def _extract_search_slots(self, transcript: str, session_state: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -310,17 +456,41 @@ Respond with ONLY valid JSON in this exact format:
                 slots["specialization_id"] = spec_id
                 break
         
-        # Try to extract location/area
-        # Look for patterns like "in [location]" or "near [location]"
+        # Try to extract location/area with multiple patterns
+        # Pattern 1: "in [location]", "near [location]", "around [location]"
         location_match = re.search(
-            r'\b(?:in|near|around)\s+([a-zA-Z]+(?:\s+[a-zA-Z]+)*)',
+            r'\b(?:in|near|around|at)\s+([a-zA-Z]+(?:\s+[a-zA-Z]+)*)',
             transcript,
             re.IGNORECASE
         )
         if location_match:
             area = location_match.group(1).strip()
-            if area:
+            if area and len(area) > 2:  # Avoid single letters
                 slots["area"] = self._normalize_area(area)
+        
+        # Pattern 2: "located in [location]", "I'm in [location]", "I am in [location]"
+        if not slots.get("area"):
+            location_match = re.search(
+                r'\b(?:located|living|staying|based)\s+(?:in|near|at)\s+([a-zA-Z]+(?:\s+[a-zA-Z]+)*)',
+                transcript,
+                re.IGNORECASE
+            )
+            if location_match:
+                area = location_match.group(1).strip()
+                if area and len(area) > 2:
+                    slots["area"] = self._normalize_area(area)
+        
+        # Pattern 3: "I'm in [location]", "I am in [location]"
+        if not slots.get("area"):
+            location_match = re.search(
+                r'\b(?:i\'m|i\s+am)\s+(?:in|at|near)\s+([a-zA-Z]+(?:\s+[a-zA-Z]+)*)',
+                transcript,
+                re.IGNORECASE
+            )
+            if location_match:
+                area = location_match.group(1).strip()
+                if area and len(area) > 2:
+                    slots["area"] = self._normalize_area(area)
 
         # Schedule parsing happens at detection level with timezone awareness
         return slots

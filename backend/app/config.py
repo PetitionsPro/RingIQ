@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     ENABLE_TRACING: bool = False
     OTEL_EXPORTER_OTLP_ENDPOINT: str = "http://jaeger:4318"
     
+    # Intent Detection Configuration
+    USE_LLM_INTENT_DETECTION: bool = True  # Set to False to use fast rules (default: True for better accuracy)
+    
     LOCAL_TIMEZONE: str = "America/Chicago"
     APP_HOST: str = "0.0.0.0"
     APP_PORT: int = 8000
