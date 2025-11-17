@@ -45,14 +45,22 @@ class IntentService:
                     model=OpenAIChat(
                         id=settings.OPENAI_MODEL_ID,
                         api_key=settings.OPENAI_API_KEY,
-                        timeout=3.0,  # 3 second timeout for faster failure
+                        timeout=10.0,  # Total request timeout
+                        max_retries=1,  # Fail fast on errors
                     ),
                     description="Intent detection agent for voice booking system",
                     instructions=[
                         "You are an intent classifier for a voice booking system.",
+                        "Analyze the user's message and conversation context to determine their intent.",
+                        "Extract relevant slot values from the message.",
                         "Respond with JSON only, no explanation.",
                     ],
                     markdown=False,
+                    # Performance optimizations
+                    use_json_mode=True,  # Force JSON output without strict schema
+                    cache_session=True,  # Cache session in memory for faster access
+                    resolve_in_context=False,  # Skip variable resolution (not using templates)
+                    telemetry=False,  # Disable telemetry to reduce overhead
                 )
     
             except Exception as e:
@@ -125,48 +133,50 @@ class IntentService:
             if k in ["specialization", "area", "contractor_id"]
         }
         
-        # Format conversation history (last 3 exchanges)
+        # Format conversation history (last 2 exchanges only for brevity)
         history_text = ""
         if conversation_history:
-            recent_history = conversation_history[-6:]  # Last 3 exchanges (6 messages)
+            recent_history = conversation_history[-4:]  # Last 2 exchanges (4 messages)
             history_lines = []
             for msg in recent_history:
                 role = "AI" if msg["role"] == "assistant" else "User"
-                history_lines.append(f"{role}: {msg['content']}")
+                # Truncate long messages to reduce token count
+                content = msg['content'][:100] + "..." if len(msg['content']) > 100 else msg['content']
+                history_lines.append(f"{role}: {content}")
             history_text = "\n".join(history_lines)
         
-        prompt = f"""Classify intent and extract slots from the user's latest message.
+        prompt = f"""Classify the user's intent and extract slot values.
 
 Conversation History:
 {history_text if history_text else "No previous messages"}
 
 Current Stage: {current_stage}
-Existing Slots: {json.dumps(context_slots) if context_slots else "none"}
+Existing Slots: {json.dumps(context_slots) if context_slots else "{}"}
 
-User's Latest Message: "{transcript}"
+User Message: "{transcript}"
 
-Intents: search, quote, hold, confirmation, cancellation, status, unknown
+Available Intents:
+- greeting: User is greeting or saying hello
+- search: User wants to find contractors for a service
+- quote: User wants pricing information
+- hold: User wants to reserve a contractor
+- confirmation: User is confirming a booking
+- cancellation: User wants to cancel
+- status: User wants to check booking status
+- unknown: Intent is unclear
 
-Extract these slots if present:
-- specialization: Service type from this list:
-  * Trades: plumbing, electrical
-  * Remodeling: kitchen-remodeling, bathroom-remodeling, basement-finishing, flip-rehab
-  * Exterior: exterior-work, roofing, deck-building, stone-veneer
-  * Interior: indoor-painting, flooring
-- area: City name from: Austin, San Antonio, New York, Chicago, Seattle, Denver, Miami, Boston, Phoenix
-- scheduled_phrase: Any date/time mentioned (e.g., "tomorrow at 10 PM")
-- contractor_id: If referring to a specific contractor
-- quantity: Number of hours/units needed (extract number only)
+Slots to Extract:
+- specialization: Service type (plumbing, electrical, kitchen-remodeling, bathroom-remodeling, roofing, deck-building, flooring, etc.)
+- area: City name (Austin, San Antonio, New York, Chicago, Seattle, Denver, Miami, Boston, Phoenix)
+- scheduled_phrase: Any date/time mentioned
+- contractor_id: Contractor reference
+- quantity: Number of hours/units
 - unit: Time unit (hours, days)
-- booking_ref: Booking reference number (e.g., "BK-12345678")
-
-Respond with JSON only:
-{{"intent": "search", "confidence": 0.95, "slots": {{"specialization": "plumbing", "area": "Brooklyn", "quantity": 3, "unit": "hours"}}}}"""
+- booking_ref: Booking reference number"""
 
         response = await self._agent.arun(prompt)
         response_text = response.content.strip()
         
-        # Try to parse JSON from response
         try:
             # Remove markdown code blocks if present
             if "```json" in response_text:
@@ -320,12 +330,14 @@ Respond with JSON only:
                 intent = "hold"
             elif any(word in lowered for word in ["confirm", "go ahead", "please confirm"]):
                 intent = "confirmation"
+            # Detect greetings (simple patterns)
+            elif self._is_greeting(transcript):
+                intent = "greeting"
 
             return IntentResult(intent=intent, slots=slots, confidence=confidence)
             
         except (json.JSONDecodeError, ValueError, KeyError) as e:
             print(f"Failed to parse LLM response: {e}")
-            print(f"Response was: {response_text}")
             # Fallback to rules
             return self._detect_with_rules(transcript, session_state)
     
@@ -371,6 +383,10 @@ Respond with JSON only:
         existing_slots = session_state.get("slots", {})
         print(f"[Rules] Transcript: '{transcript}'")
         print(f"[Rules] Existing slots: {existing_slots}")
+
+        # Check for greetings first
+        if self._is_greeting(transcript):
+            return IntentResult(intent="greeting", slots=slots, confidence=0.95)
 
         # Simple keyword matching as fallback
         if any(word in transcript_lower for word in ["confirm", "yes confirm", "go ahead", "book it", "book for", "schedule it", "schedule for"]):
@@ -646,6 +662,41 @@ Respond with JSON only:
             "scheduled_date": localized.strftime("%Y-%m-%d"),
             "scheduled_time": localized.strftime("%H:%M"),
         }
+
+    @staticmethod
+    def _is_greeting(transcript: str) -> bool:
+        """Check if transcript is a greeting.
+        
+        Args:
+            transcript: User transcript text
+            
+        Returns:
+            True if transcript is a greeting
+        """
+        transcript_lower = transcript.lower().strip()
+        
+        # Remove punctuation for matching
+        cleaned = re.sub(r'[^\w\s]', '', transcript_lower)
+        
+        # Common greetings
+        greetings = {
+            "hi", "hello", "hey", "hiya", "howdy",
+            "good morning", "good afternoon", "good evening",
+            "morning", "afternoon", "evening",
+            "greetings", "whats up", "sup", "yo",
+            "hi there", "hello there", "hey there",
+        }
+        
+        # Check exact match or starts with greeting
+        if cleaned in greetings:
+            return True
+        
+        # Check if starts with greeting (e.g., "hi how are you")
+        for greeting in greetings:
+            if cleaned.startswith(greeting + " ") or cleaned.startswith(greeting):
+                return True
+        
+        return False
 
     @staticmethod
     def _contains_schedule_hint(transcript: str) -> bool:

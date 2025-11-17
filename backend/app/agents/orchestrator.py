@@ -131,7 +131,11 @@ class HybridOrchestrator:
                 target_intent=None,
                 knowledge_snippets=[],
             )
-        if intent == "cancellation":
+        if intent == "greeting":
+            # Handle greetings with a welcoming response
+            action = "greeting"
+            reply_text = None  # Will be handled by booking service
+        elif intent == "cancellation":
             action = "reset"
         elif intent == "status":
             action = "status"

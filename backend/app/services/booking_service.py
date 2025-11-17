@@ -382,6 +382,10 @@ class BookingService:
             reply = decision.reply_text or self._greeting_prefix(session_state)
             return ConversationOutcome(reply, stage, sub_stage)
 
+        if decision.action == "greeting":
+            reply = self._handle_greeting(session_state)
+            return ConversationOutcome(reply, ConversationStage.DISCOVERY, ConversationSubStage.COLLECTING_SLOTS)
+
         if decision.action == "reset":
             message = self._reset_session_state(session_state)
             return ConversationOutcome(message, ConversationStage.DISCOVERY, ConversationSubStage.COLLECTING_SLOTS)
@@ -731,6 +735,34 @@ class BookingService:
         if start:
             parts.append(f"starting {start}")
         return ", ".join(parts) + "."
+
+    @staticmethod
+    def _handle_greeting(session_state: dict[str, Any]) -> str:
+        """Handle greeting intent with a welcoming message.
+        
+        Args:
+            session_state: Current session state
+            
+        Returns:
+            Greeting message string
+        """
+        meta = session_state.setdefault("_stage_meta", {})
+        
+        # Check if this is a returning user (has conversation history)
+        conversation_history = session_state.get("_conversation_history", [])
+        has_history = len(conversation_history) > 2  # More than just this greeting
+        
+        if has_history:
+            # Returning user - shorter greeting
+            return "Hello again! How can I help you today?"
+        else:
+            # New user - full introduction
+            meta["greeted"] = True
+            return (
+                "Hi there! I'm your VoiceAI scheduling assistant. "
+                "I can help you find and book contractors for services like plumbing, electrical work, "
+                "remodeling, and more. What service do you need?"
+            )
 
     @staticmethod
     def _greeting_prefix(session_state: dict[str, Any]) -> str:
